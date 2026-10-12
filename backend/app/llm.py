@@ -30,7 +30,8 @@ def _client():
     return genai.Client(api_key=get_settings().GOOGLE_API_KEY)
 
 
-def _interaction(prompt: str, response_schema: Optional[dict] = None) -> str:
+def _interaction(prompt: str, response_schema: Optional[dict] = None,
+                 model: Optional[str] = None) -> str:
     """Run one stateless Gemini interaction and return only final text."""
     from google.genai import types
 
@@ -39,7 +40,8 @@ def _interaction(prompt: str, response_schema: Optional[dict] = None) -> str:
     # ``_client().interactions.create(...)`` lets the short-lived Client be
     # garbage-collected (and closed) before the SDK sends its HTTP request.
     client = _client()
-    kwargs: dict[str, Any] = {"model": settings.GEMINI_MODEL, "input": prompt, "store": False}
+    model_name = model or settings.GEMINI_MODEL
+    kwargs: dict[str, Any] = {"model": model_name, "input": prompt, "store": False}
     if response_schema:
         kwargs["response_format"] = {
             "type": "text", "mime_type": "application/json", "schema": response_schema,
@@ -54,7 +56,7 @@ def _interaction(prompt: str, response_schema: Optional[dict] = None) -> str:
         if response_schema:
             config.update({"response_mime_type": "application/json", "response_schema": response_schema})
         response = client.models.generate_content(
-            model=settings.GEMINI_MODEL,
+            model=model_name,
             contents=prompt,
             config=types.GenerateContentConfig(**config),
         )
@@ -135,7 +137,8 @@ def _grounded(question: str, columns: List[str], rows: List[dict]) -> str:
     return grounded_answer(question, columns, rows)
 
 
-def repair_sql_with_llm(question: str, bad_sql: str, error: str, schema_context: str) -> str:
+def repair_sql_with_llm(question: str, bad_sql: str, error: str, schema_context: str,
+                        model: Optional[str] = None) -> str:
     if not has_llm_runtime():
         return ""
     prompt = f"""Return only a corrected single read-only SELECT statement.
@@ -149,7 +152,7 @@ Invalid SQL: {bad_sql}
 Error: {error}
 Corrected SQL:"""
     try:
-        return _clean_sql(_interaction(prompt))
+        return _clean_sql(_interaction(prompt, model=model))
     except Exception as exc:
         log.warning("Gemini SQL repair failed: %s", exc)
         return ""

@@ -41,6 +41,7 @@ class AgentState(TypedDict, total=False):
     sql: str
     validation_error: Optional[str]
     retry_count: int
+    escalation_attempted: bool
     columns: List[str]
     rows: List[Dict[str, Any]]
     row_count: int
@@ -206,7 +207,8 @@ def node_assistant_info(state: AgentState) -> AgentState:
 def node_generate(state: AgentState) -> AgentState:
     sql = generate_sql_with_llm(state["question"], state.get("schema_context", ""), state.get("history"))
     log.info("generated SQL: %s", sql[:200])
-    return {"sql": sql, "retry_count": state.get("retry_count", 0), "unhandled_fallback": not bool(sql.strip())}
+    return {"sql": sql, "retry_count": state.get("retry_count", 0),
+            "escalation_attempted": False, "unhandled_fallback": not bool(sql.strip())}
 
 
 def node_unhandled_fallback(state: AgentState) -> AgentState:
@@ -269,10 +271,23 @@ def node_execute(state: AgentState) -> AgentState:
 def node_repair(state: AgentState) -> AgentState:
     settings = get_settings()
     rc = state.get("retry_count", 0) + 1
+    # A more capable model is a paid escape hatch, not the normal repair
+    # path.  It is called only after a generated query failed validation or
+    # execution, and only once per user question.
+    escalation_model = settings.GEMINI_ESCALATION_MODEL.strip()
+    use_escalation = bool(
+        escalation_model
+        and escalation_model != settings.GEMINI_MODEL
+        and not state.get("escalation_attempted", False)
+    )
+    model = escalation_model if use_escalation else None
     fixed = repair_sql_with_llm(state["question"], state.get("sql", ""),
-                                state.get("validation_error", ""), state.get("schema_context", ""))
-    log.info("repair attempt %d: %s", rc, fixed[:200])
-    return {"sql": fixed, "retry_count": rc}
+                                state.get("validation_error", ""), state.get("schema_context", ""),
+                                model=model)
+    log.info("repair attempt %d using %s: %s", rc,
+             model or settings.GEMINI_MODEL, fixed[:200])
+    return {"sql": fixed, "retry_count": rc,
+            "escalation_attempted": state.get("escalation_attempted", False) or use_escalation}
 
 
 def node_clarify(state: AgentState) -> AgentState:
