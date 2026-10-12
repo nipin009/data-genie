@@ -20,7 +20,12 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "postgresql+psycopg2://nipinmishra@/local_db?host=/tmp"
     TABLE_PREFIX: str = "dg_"
     GOOGLE_API_KEY: str = ""
+    # The economical primary model is used for every first-pass request.  Set
+    # this explicitly (for example, to gemini-3.8-flash) only when a failed
+    # validation/execution attempt should receive one higher-capability repair.
+    # Leaving it empty guarantees that no more expensive model is called.
     GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    GEMINI_ESCALATION_MODEL: str = ""
     LLM_TIMEOUT_SECONDS: int = 30
 
     QUERY_TIMEOUT_MS: int = 15000

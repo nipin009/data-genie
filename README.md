@@ -95,6 +95,7 @@ Benchmark `benchmark/questions.yaml` (18 questions): joins, aggregations, edge c
 | `TABLE_PREFIX` | `dg_` | Physical table prefix; all tables/queries use it |
 | `GOOGLE_API_KEY` | — | Enables Gemini; offline fallback otherwise |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model name |
+| `GEMINI_ESCALATION_MODEL` | — | Optional one-time repair model after a validation/execution failure; leave unset to cap spend at the primary model |
 | `QUERY_TIMEOUT_MS` / `MAX_ROWS` / `MAX_REPAIR_RETRIES` | 15000 / 500 / 2 | Guardrails |
 | `MAX_QUERY_COST` / `LLM_SUMMARIZER` | 0 / false | Optional Postgres planner-cost cap / optional second LLM prose call |
 | `AUTH_ENABLED` / `API_KEYS` | false / — | Optional API-key RBAC; keys use `secret:analyst` or `secret:admin` |

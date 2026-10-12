@@ -1,6 +1,7 @@
 """Graph-level tests: repair bound + routing on local_db (no HTTP)."""
 import os
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["GOOGLE_API_KEY"] = ""
@@ -41,6 +42,31 @@ def test_graph_repair_bounded():
     assert get_settings().MAX_REPAIR_RETRIES <= 3
     r = validate_sql("SELEC broken syntax", {"dg_orders": {"order_id"}})
     assert not r.ok
+
+
+def test_repair_uses_optional_escalation_once(monkeypatch):
+    """A costly model is never part of the first-pass or repeat-repair path."""
+    import app.graph as graph
+
+    settings = SimpleNamespace(
+        GEMINI_MODEL="gemini-3.5-flash-lite",
+        GEMINI_ESCALATION_MODEL="gemini-3.8-flash",
+    )
+    called_models = []
+    monkeypatch.setattr(graph, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        graph,
+        "repair_sql_with_llm",
+        lambda *_args, model=None: called_models.append(model) or "SELECT 1",
+    )
+    state = {"question": "x", "sql": "bad", "validation_error": "invalid", "schema_context": "ctx"}
+
+    first = graph.node_repair(state)
+    second = graph.node_repair({**state, **first})
+
+    assert called_models == ["gemini-3.8-flash", None]
+    assert first["escalation_attempted"] is True
+    assert second["escalation_attempted"] is True
 
 
 def test_empty_result_grounded_message():
