@@ -11,12 +11,12 @@ import json
 import time
 from typing import AsyncIterator, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
 from . import conversation_store as store
-from .auth import require_role
+from .auth import principal_for_request, require_role
 from .config import get_settings
 from .graph import get_schema_snapshot, run_question
 from .logging_config import log, setup_logging
@@ -28,9 +28,17 @@ setup_logging(settings.LOG_LEVEL)
 
 app = FastAPI(title="Data Genie — Text-to-SQL", version="1.0.0")
 
+
+def _cors_origins() -> list[str]:
+    """Keep local browser origins out of production credentialed CORS."""
+    origins = {settings.FRONTEND_ORIGIN}
+    if settings.APP_ENV != "production":
+        origins.update({"http://localhost:3000", "http://127.0.0.1:3000"})
+    return sorted(origins)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=list({settings.FRONTEND_ORIGIN, "http://localhost:3000", "http://127.0.0.1:3000"}),
+    allow_origins=_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -45,6 +53,7 @@ async def api_auth(request, call_next):
     try:
         roles = ("admin",) if request.url.path.startswith("/api/dashboard") else ("analyst", "admin")
         request.state.role = await require_role(request, *roles)
+        request.state.principal = principal_for_request(request)
     except HTTPException as exc:
         from fastapi.responses import JSONResponse
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers or {})
@@ -95,7 +104,7 @@ def healthz():
     from .llm import has_llm_runtime
     return {
         "status": "ok",
-        "llm_configured": bool(runtime.GOOGLE_API_KEY),
+        "llm_configured": runtime.LLM_PROVIDER != "none" and bool(runtime.LLM_MODEL),
         "llm_runtime_available": has_llm_runtime(),
         "offline_fallback_enabled": runtime.ALLOW_DETERMINISTIC_FALLBACK,
     }
@@ -109,8 +118,15 @@ def readyz():
     if not has_llm_runtime() and not runtime.ALLOW_DETERMINISTIC_FALLBACK:
         raise HTTPException(
             503,
-            "Text-to-SQL is not configured. Set GOOGLE_API_KEY and install the maintained google-genai package, or enable the limited deterministic fallback for demo use.",
+            "Text-to-SQL is not configured. Start Ollama and pull the configured local model, or enable the limited deterministic fallback for demo use.",
         )
+    try:
+        snap = get_schema_snapshot()
+        if not snap.tables:
+            raise RuntimeError(f"no tables match TABLE_PREFIX={runtime.TABLE_PREFIX!r}")
+    except Exception:
+        log.exception("readiness database/schema check failed")
+        raise HTTPException(503, "Database or approved analytics schema is unavailable.")
     return {"status": "ready", "mode": "llm" if has_llm_runtime() else "limited_offline"}
 
 
@@ -186,17 +202,21 @@ def dashboard_metrics(limit: int = Query(1000, ge=1, le=5000)):
 
 
 @app.post("/api/chat", response_model=ChatResponse)
-def chat(req: ChatRequest):
+def chat(req: ChatRequest, request: Request):
     started = time.perf_counter()
-    cid = store.get_or_create(req.conversation_id)
-    hist = store.history(cid)
+    owner = request.state.principal
+    try:
+        cid = store.get_or_create(req.conversation_id, owner)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    hist = store.history(cid, owner_id=owner)
     # If a clarification was pending and user replies, merge context.
-    pending = store.pop_pending(cid)
+    pending = store.pop_pending(cid, owner)
     question = req.message
     if pending.get("questions"):
         question = _clarification_prompt(pending.get("original_question", ""), pending["questions"],
                                          pending.get("clarification_context", ""), req.message)
-    store.append(cid, "user", req.message)
+    store.append(cid, "user", req.message, owner_id=owner)
     try:
         result = run_question(question, hist)
     except Exception as e:
@@ -206,22 +226,27 @@ def chat(req: ChatRequest):
     if result.get("classification") == "ambiguous":
         store.set_pending(cid, result.get("clarification_questions", []),
                           pending.get("original_question") or req.message, result.get("query_spec"),
-                          pending.get("clarification_context", "") + ("\n" if pending.get("clarification_context") else "") + req.message)
-    store.append(cid, "assistant", result.get("answer", ""), result)
+                          pending.get("clarification_context", "") + ("\n" if pending.get("clarification_context") else "") + req.message,
+                          owner_id=owner)
+    store.append(cid, "assistant", result.get("answer", ""), result, owner_id=owner)
     _audit(cid, req.message, result, started)
     return _to_response(cid, result)
 
 
 @app.post("/api/clarify", response_model=ChatResponse)
-def clarify(req: ClarifyRequest):
+def clarify(req: ClarifyRequest, request: Request):
     started = time.perf_counter()
-    cid = store.get_or_create(req.conversation_id)
-    pending = store.pop_pending(cid)
-    hist = store.history(cid)
+    owner = request.state.principal
+    try:
+        cid = store.get_or_create(req.conversation_id, owner)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    pending = store.pop_pending(cid, owner)
+    hist = store.history(cid, owner_id=owner)
     combined = (_clarification_prompt(pending.get("original_question", ""), pending.get("questions", []),
                                       pending.get("clarification_context", ""), req.answers)
                 if pending.get("questions") else req.answers)
-    store.append(cid, "user", req.answers)
+    store.append(cid, "user", req.answers, owner_id=owner)
     try:
         result = run_question(combined, hist)
     except Exception as e:
@@ -232,28 +257,36 @@ def clarify(req: ClarifyRequest):
         prior = pending.get("clarification_context", "")
         all_answers = prior + ("\n" if prior else "") + req.answers
         store.set_pending(cid, result.get("clarification_questions", []),
-                          pending.get("original_question", ""), result.get("query_spec"), all_answers)
-    store.append(cid, "assistant", result.get("answer", ""), result)
+                          pending.get("original_question", ""), result.get("query_spec"), all_answers, owner_id=owner)
+    store.append(cid, "assistant", result.get("answer", ""), result, owner_id=owner)
     _audit(cid, req.answers, result, started)
     return _to_response(cid, result)
 
 
 @app.get("/api/history/{cid}", response_model=ConversationHistory)
-def get_history(cid: str):
-    return ConversationHistory(conversation_id=cid,
-                               messages=store.history(cid))
+def get_history(cid: str, request: Request):
+    try:
+        return ConversationHistory(conversation_id=cid,
+                                   messages=store.history(cid, owner_id=request.state.principal,
+                                                           allow_admin=request.state.role == "admin"))
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
 
 
 @app.post("/api/chat/stream")
-def chat_stream(req: ChatRequest):
+def chat_stream(req: ChatRequest, request: Request):
     started = time.perf_counter()
-    cid = store.get_or_create(req.conversation_id)
-    hist = store.history(cid)
-    pending = store.pop_pending(cid)
+    owner = request.state.principal
+    try:
+        cid = store.get_or_create(req.conversation_id, owner)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    hist = store.history(cid, owner_id=owner)
+    pending = store.pop_pending(cid, owner)
     question = (_clarification_prompt(pending.get("original_question", ""), pending.get("questions", []),
                                       pending.get("clarification_context", ""), req.message)
                 if pending.get("questions") else req.message)
-    store.append(cid, "user", req.message)
+    store.append(cid, "user", req.message, owner_id=owner)
 
     def event_stream() -> AsyncIterator[str]:
         def send(evt: str, data: dict) -> str:
@@ -271,11 +304,11 @@ def chat_stream(req: ChatRequest):
             all_answers = prior + ("\n" if prior else "") + req.message
             store.set_pending(cid, result.get("clarification_questions", []),
                               pending.get("original_question") or req.message,
-                              result.get("query_spec"), all_answers)
+                              result.get("query_spec"), all_answers, owner_id=owner)
             yield send("status", {"stage": "clarification_needed"})
         else:
             yield send("status", {"stage": "answering"})
-        store.append(cid, "assistant", result.get("answer", ""), result)
+        store.append(cid, "assistant", result.get("answer", ""), result, owner_id=owner)
         _audit(cid, req.message, result, started)
         resp = _to_response(cid, result).model_dump()
         yield send("final", resp)

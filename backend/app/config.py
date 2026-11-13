@@ -2,7 +2,9 @@
 import os
 from pathlib import Path
 from functools import lru_cache
+from typing import Literal
 
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,14 +20,15 @@ class Settings(BaseSettings):
     # Primary store: local Postgres database "local_db" (dg_-prefixed tables).
     # Host Postgres runs on the default socket; override via DATABASE_URL env.
     DATABASE_URL: str = "postgresql+psycopg2://nipinmishra@/local_db?host=/tmp"
-    TABLE_PREFIX: str = "dg_"
-    GOOGLE_API_KEY: str = ""
-    # The economical primary model is used for every first-pass request.  Set
-    # this explicitly (for example, to gemini-3.8-flash) only when a failed
-    # validation/execution attempt should receive one higher-capability repair.
-    # Leaving it empty guarantees that no more expensive model is called.
-    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
-    GEMINI_ESCALATION_MODEL: str = ""
+    # Never permit an empty prefix: it would expose unrelated tables when the
+    # app connects to a shared database.
+    TABLE_PREFIX: str = Field(default="dg_", pattern=r"^[A-Za-z][A-Za-z0-9_]*_$")
+    # Ollama runs open-weight models locally, with no hosted-model API key.
+    # qwen2.5-coder is a good free starting point for SQL generation.
+    LLM_PROVIDER: Literal["ollama", "none"] = "ollama"
+    LLM_BASE_URL: str = "http://127.0.0.1:11434"
+    LLM_MODEL: str = "qwen2.5-coder:7b"
+    LLM_ESCALATION_MODEL: str = ""
     LLM_TIMEOUT_SECONDS: int = 30
 
     QUERY_TIMEOUT_MS: int = 15000
@@ -42,8 +45,8 @@ class Settings(BaseSettings):
     # and API-key authentication; mutations still require per-request approval.
     ENABLE_MUTATIONS: bool = False
     MUTATION_APPROVAL_TTL_SECONDS: int = 300
-    # Test/demo compatibility only. Production generic Text-to-SQL must use
-    # Gemini; this flag is false unless explicitly enabled.
+    # Test/demo compatibility only. Production generic Text-to-SQL must use a
+    # configured local model; this flag is false unless explicitly enabled.
     ALLOW_DETERMINISTIC_FALLBACK: bool = False
 
     # Disabled for local development. In production set AUTH_ENABLED=true and
@@ -51,8 +54,31 @@ class Settings(BaseSettings):
     API_KEYS: str = ""
     AUTH_ENABLED: bool = False
 
+    APP_ENV: Literal["development", "test", "production"] = "development"
     LOG_LEVEL: str = "INFO"
     FRONTEND_ORIGIN: str = "http://localhost:3000"
+
+    @field_validator("FRONTEND_ORIGIN")
+    @classmethod
+    def frontend_origin_is_single_origin(cls, value: str) -> str:
+        value = value.rstrip("/")
+        if not value.startswith(("http://", "https://")) or "," in value:
+            raise ValueError("FRONTEND_ORIGIN must be one explicit http(s) origin.")
+        return value
+
+    @model_validator(mode="after")
+    def production_requires_access_controls(self) -> "Settings":
+        if self.APP_ENV != "production":
+            return self
+        if not self.AUTH_ENABLED or not self.API_KEYS:
+            raise ValueError("production requires AUTH_ENABLED=true and non-empty API_KEYS.")
+        if self.ALLOW_DETERMINISTIC_FALLBACK:
+            raise ValueError("production must not enable ALLOW_DETERMINISTIC_FALLBACK.")
+        if self.LLM_PROVIDER == "none" or not self.LLM_MODEL:
+            raise ValueError("production requires a configured local LLM provider and model.")
+        if "localhost" in self.FRONTEND_ORIGIN or "127.0.0.1" in self.FRONTEND_ORIGIN:
+            raise ValueError("production FRONTEND_ORIGIN cannot be a localhost origin.")
+        return self
 
 
 @lru_cache

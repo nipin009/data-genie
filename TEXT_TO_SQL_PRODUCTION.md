@@ -13,14 +13,14 @@ controls to decide what can run. Treat model output as untrusted input.
 For this project, the recommended default is:
 
 ```text
-Gemini Flash-Lite (default) -> typed plan -> approved schema context
+Local Ollama model (default: qwen2.5-coder:7b) -> typed plan -> approved schema context
   -> SQL AST validation -> isolated, read-only analytics role -> bounded result
   -> grounded answer
 ```
 
 When the first query fails validation or execution, optionally use one stronger
 model call to repair it. This application supports that with
-`GEMINI_ESCALATION_MODEL`; it is deliberately unset by default. A specialised
+`LLM_ESCALATION_MODEL`; it is deliberately unset by default. A specialised
 local Text-to-SQL model is an option for data-residency requirements, but it
 must use the same context, validation, authorization, and evaluation layers.
 
@@ -57,8 +57,8 @@ functions, or an incorrect definition of revenue.
 
 ### Recommended production routing
 
-1. Send every standard request to an economical, capable general model.
-   In this repository that is `gemini-3.5-flash-lite`.
+1. Send every standard request to an approved locally hosted model.
+   In this repository that is Ollama's `qwen2.5-coder:7b` by default.
 2. Pass only compact, relevant context: selected tables and columns, approved
    join edges, metric definitions, a few examples, and already-resolved values.
    Do not send a whole enterprise schema on every request.
@@ -714,7 +714,7 @@ Already implemented:
   ceiling, and a restricted application database role;
 - grounded answers, audit records, application roles, and scoped `dg_*` tables;
 - bounded repair attempts; and
-- optional one-time expensive-model repair via `GEMINI_ESCALATION_MODEL`.
+- optional one-time local-model repair via `LLM_ESCALATION_MODEL`.
 
 Highest-priority next hardening work:
 
@@ -751,12 +751,11 @@ Highest-priority next hardening work:
 
 ## Sources consulted
 
-- [Google Gemini structured outputs](https://ai.google.dev/gemini-api/docs/structured-output)
-  — structured output improves response shape, but semantic correctness still
-  needs independent checks.
-- [Google Gemini model guidance](https://ai.google.dev/gemini-api/docs/models)
-  and [pricing](https://ai.google.dev/gemini-api/docs/pricing) — current hosted
-  model capabilities and cost trade-offs.
+- [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs)
+  — local JSON-schema output improves response shape, but semantic correctness
+  still needs independent checks.
+- [Ollama model library](https://ollama.com/library) — locally runnable,
+  open-weight model options and model-management workflow.
 - [Snowflake Arctic-Text2SQL-R1 7B model card](https://huggingface.co/Snowflake/Arctic-Text2SQL-R1-7B)
   and [paper](https://arxiv.org/abs/2505.20315) — a specialised open Text-to-SQL
   candidate and its evaluation approach.

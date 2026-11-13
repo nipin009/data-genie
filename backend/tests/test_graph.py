@@ -4,7 +4,7 @@ import sys
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-os.environ["GOOGLE_API_KEY"] = ""
+os.environ["LLM_PROVIDER"] = "none"
 
 
 def _seed(tmp="test_graph_local.db"):
@@ -49,8 +49,8 @@ def test_repair_uses_optional_escalation_once(monkeypatch):
     import app.graph as graph
 
     settings = SimpleNamespace(
-        GEMINI_MODEL="gemini-3.5-flash-lite",
-        GEMINI_ESCALATION_MODEL="gemini-3.8-flash",
+        LLM_MODEL="qwen2.5-coder:7b",
+        LLM_ESCALATION_MODEL="qwen2.5-coder:14b",
     )
     called_models = []
     monkeypatch.setattr(graph, "get_settings", lambda: settings)
@@ -64,7 +64,7 @@ def test_repair_uses_optional_escalation_once(monkeypatch):
     first = graph.node_repair(state)
     second = graph.node_repair({**state, **first})
 
-    assert called_models == ["gemini-3.8-flash", None]
+    assert called_models == ["qwen2.5-coder:14b", None]
     assert first["escalation_attempted"] is True
     assert second["escalation_attempted"] is True
 

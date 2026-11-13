@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-os.environ["GOOGLE_API_KEY"] = ""
+os.environ["LLM_PROVIDER"] = "none"
 os.environ["TABLE_PREFIX"] = "dg_"
 
 
@@ -180,6 +180,25 @@ def test_optional_api_key_rbac(client, monkeypatch):
         assert client.post("/api/chat", headers={"X-API-Key": "analyst-secret"}, json={"message": "Give table names only"}).status_code == 200
         assert client.get("/api/dashboard/logs", headers={"X-API-Key": "analyst-secret"}).status_code == 403
         assert client.get("/api/dashboard/logs", headers={"X-API-Key": "admin-secret"}).status_code == 200
+    finally:
+        monkeypatch.setenv("AUTH_ENABLED", "false")
+        monkeypatch.delenv("API_KEYS", raising=False)
+        get_settings.cache_clear()
+
+
+def test_api_key_owners_cannot_read_or_continue_each_others_conversations(client, monkeypatch):
+    monkeypatch.setenv("AUTH_ENABLED", "true")
+    monkeypatch.setenv("API_KEYS", "analyst-one:analyst,analyst-two:analyst")
+    from app.config import get_settings
+    get_settings.cache_clear()
+    try:
+        first = client.post("/api/chat", headers={"X-API-Key": "analyst-one"},
+                            json={"message": "Give table names only"})
+        assert first.status_code == 200
+        cid = first.json()["conversation_id"]
+        assert client.get(f"/api/history/{cid}", headers={"X-API-Key": "analyst-two"}).status_code == 403
+        assert client.post("/api/chat", headers={"X-API-Key": "analyst-two"},
+                           json={"message": "Give table names only", "conversation_id": cid}).status_code == 403
     finally:
         monkeypatch.setenv("AUTH_ENABLED", "false")
         monkeypatch.delenv("API_KEYS", raising=False)

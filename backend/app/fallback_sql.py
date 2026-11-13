@@ -1,4 +1,4 @@
-"""Deterministic fallback SQL builder (used when no Gemini key is set).
+"""Deterministic fallback SQL builder (used when no local model is available).
 
 Covers common benchmark patterns: revenue/order counts, top products, orders by
 status/date, customer lookups, reviews/ratings, payments. Always emits a single

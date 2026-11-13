@@ -215,8 +215,8 @@ def node_unhandled_fallback(state: AgentState) -> AgentState:
     return {
         "answer": (
             "This deployment is running in limited offline mode, so it cannot safely generate SQL "
-            "for that request. I won't substitute a different calculation. Configure Gemini with "
-            "GOOGLE_API_KEY for general Text-to-SQL, or try a supported demo metric such as revenue, "
+            "for that request. I won't substitute a different calculation. Start Ollama with the configured "
+            "local model for general Text-to-SQL, or try a supported demo metric such as revenue, "
             "order count, average order value, ratings, returns, payments, or a category/country/segment/brand breakdown."
         ),
         "done": True,
@@ -224,7 +224,7 @@ def node_unhandled_fallback(state: AgentState) -> AgentState:
         "columns": [],
         "rows": [],
         "row_count": 0,
-        "chart": {"type": "none", "reason": "general Text-to-SQL requires a configured Gemini runtime"},
+        "chart": {"type": "none", "reason": "general Text-to-SQL requires a configured local model"},
     }
 
 
@@ -274,10 +274,10 @@ def node_repair(state: AgentState) -> AgentState:
     # A more capable model is a paid escape hatch, not the normal repair
     # path.  It is called only after a generated query failed validation or
     # execution, and only once per user question.
-    escalation_model = settings.GEMINI_ESCALATION_MODEL.strip()
+    escalation_model = settings.LLM_ESCALATION_MODEL.strip()
     use_escalation = bool(
         escalation_model
-        and escalation_model != settings.GEMINI_MODEL
+        and escalation_model != settings.LLM_MODEL
         and not state.get("escalation_attempted", False)
     )
     model = escalation_model if use_escalation else None
@@ -285,7 +285,7 @@ def node_repair(state: AgentState) -> AgentState:
                                 state.get("validation_error", ""), state.get("schema_context", ""),
                                 model=model)
     log.info("repair attempt %d using %s: %s", rc,
-             model or settings.GEMINI_MODEL, fixed[:200])
+             model or settings.LLM_MODEL, fixed[:200])
     return {"sql": fixed, "retry_count": rc,
             "escalation_attempted": state.get("escalation_attempted", False) or use_escalation}
 

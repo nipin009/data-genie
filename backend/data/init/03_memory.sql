@@ -2,10 +2,12 @@
 -- of the dg_ analytics schema, so generated Text-to-SQL cannot access them.
 CREATE TABLE IF NOT EXISTS datagenie_sessions (
   conversation_id VARCHAR(80) PRIMARY KEY,
+  owner_id VARCHAR(80) NOT NULL DEFAULT 'local',
   created_at TIMESTAMP NOT NULL,
   updated_at TIMESTAMP NOT NULL,
   pending_clarification TEXT NOT NULL DEFAULT '{}'
 );
+ALTER TABLE datagenie_sessions ADD COLUMN IF NOT EXISTS owner_id VARCHAR(80) NOT NULL DEFAULT 'local';
 
 CREATE TABLE IF NOT EXISTS datagenie_messages (
   message_id VARCHAR(40) PRIMARY KEY,

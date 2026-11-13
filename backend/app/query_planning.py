@@ -1,9 +1,8 @@
 """Structured planning before SQL generation.
 
 The LLM is asked for a typed representation of the request, not SQL, before
-the SQL-generation call.  The deterministic QuerySpec parser remains a safe
-offline fallback, while the structured plan broadens language coverage when a
-Gemini key is configured.
+the SQL-generation call. The deterministic QuerySpec parser remains a safe
+offline fallback, while a local structured plan broadens language coverage.
 """
 from typing import Any, Dict, List, Optional
 
@@ -30,14 +29,12 @@ class StructuredQueryPlan(BaseModel):
 
 
 def plan_question(question: str, schema_context: str) -> Optional[StructuredQueryPlan]:
-    """Ask Gemini for a schema-grounded plan using structured output.
+    """Ask the configured local model for a schema-grounded plan.
 
     A planning failure is intentionally non-fatal: deterministic parsing and
     the downstream SQL guardrails still apply, which keeps offline operation
     and model-outage behavior safe.
     """
-    if not get_settings().GOOGLE_API_KEY:
-        return None
     try:
         from .llm import generate_structured, has_llm_runtime
         if not has_llm_runtime():

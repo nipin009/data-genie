@@ -132,7 +132,7 @@ class IntentPayload(BaseModel):
 
 
 def _classify_with_llm(question: str, table_names: Optional[List[str]], history: Optional[List[dict]] = None) -> Optional[Classification]:
-    """Use Gemini structured JSON classification before schema retrieval.
+    """Use the local model's structured JSON classification before schema retrieval.
 
     Only table names are supplied at this stage, never the complete schema.
     A conservative local fallback is retained for offline development and model
@@ -177,7 +177,7 @@ def classify(question: str, table_names: Optional[List[str]] = None, history: Op
         return _classify_fallback(question, table_names)
     # Generic Text-to-SQL cannot be honestly emulated with phrase-specific
     # routing. Require the configured LLM rather than silently applying rules.
-    return Classification("unsupported", "Generic Text-to-SQL requires a configured Gemini API key; no query was generated.")
+    return Classification("unsupported", "Generic Text-to-SQL requires a configured local Ollama model; no query was generated.")
 
 
 def _deterministic_intent_guard(question: str) -> Optional[Classification]:

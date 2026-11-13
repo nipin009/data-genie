@@ -1,5 +1,6 @@
 """Small, deployment-friendly API-key RBAC boundary."""
 import hmac
+import hashlib
 from typing import Optional
 
 from fastapi import HTTPException, Request, status
@@ -31,3 +32,15 @@ async def require_role(request: Request, *allowed_roles: str) -> str:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                             detail="Your role is not allowed to access this resource.")
     return role
+
+
+def principal_for_request(request: Request) -> str:
+    """Return a stable, non-reversible conversation-owner identifier."""
+    if not get_settings().AUTH_ENABLED:
+        return "local"
+    key = request.headers.get("X-API-Key")
+    if not key:
+        return "anonymous"
+    # Persist only a fingerprint, never the API key itself. Deployments using
+    # SSO can replace this with the authenticated subject claim.
+    return "key-" + hashlib.sha256(key.encode("utf-8")).hexdigest()
