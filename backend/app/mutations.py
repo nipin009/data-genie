@@ -11,13 +11,14 @@ import re
 import uuid
 from typing import Dict, Optional, Set
 
+from pydantic import BaseModel, Field
 import sqlglot
 import sqlglot.expressions as exp
 from sqlalchemy import inspect, text
 
 from .config import get_settings
 from .db import get_engine
-from .llm import has_llm_key, _gemini_model
+from .llm import generate_structured, has_llm_runtime
 
 
 @dataclass
@@ -29,6 +30,14 @@ class MutationProposal:
     risk: str
     expires_at: datetime
     status: str = "pending"
+
+
+class MutationProposalPayload(BaseModel):
+    """Strict response contract for a locally generated mutation proposal."""
+
+    sql: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    risk: str = Field(min_length=1)
 
 
 _pending: Dict[str, MutationProposal] = {}
@@ -69,22 +78,19 @@ def validate_mutation(sql: str, known_tables: Optional[Set[str]] = None) -> str:
 
 
 def _generate_proposal(instruction: str) -> tuple[str, str, str]:
-    if not has_llm_key():
-        raise ValueError("Gemini is required to prepare a mutation proposal. Configure GOOGLE_API_KEY first.")
+    if not has_llm_runtime():
+        raise ValueError("A configured local Ollama model is required to prepare a mutation proposal.")
     schema = ", ".join(sorted(_allowed_tables()))
     prompt = f'''Create one cautious PostgreSQL mutation proposal for an administrator.
 Allowed existing tables: {schema}
 Return ONLY JSON with string fields sql, summary, risk.
 Rules: one INSERT, UPDATE, DELETE, CREATE TABLE, ALTER TABLE, or DROP TABLE; target only dg_ tables; UPDATE/DELETE must contain a precise WHERE clause; never touch datagenie_ tables; do not use multiple statements; do not invent tables or columns. The proposal will require separate human approval before execution.
 Administrator instruction: {instruction}'''
-    raw = (_gemini_model().invoke(prompt).content or "").strip()
-    if "```" in raw:
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
     try:
-        value = json.loads(raw)
-        return str(value["sql"]), str(value.get("summary") or instruction), str(value.get("risk") or "Review the SQL before applying it.")
+        value = generate_structured(prompt, MutationProposalPayload)
+        return value.sql, value.summary, value.risk
     except Exception as exc:
-        raise ValueError("Gemini did not return a valid mutation proposal.") from exc
+        raise ValueError("The local model did not return a valid mutation proposal.") from exc
 
 
 def preview_mutation(instruction: str) -> MutationProposal:

@@ -29,6 +29,7 @@ def ensure_tables() -> None:
     ddl = [
         """CREATE TABLE IF NOT EXISTS datagenie_sessions (
             conversation_id VARCHAR(80) PRIMARY KEY,
+            owner_id VARCHAR(80) NOT NULL DEFAULT 'local',
             created_at TIMESTAMP NOT NULL,
             updated_at TIMESTAMP NOT NULL,
             pending_clarification TEXT NOT NULL DEFAULT '{}'
@@ -57,6 +58,10 @@ def ensure_tables() -> None:
         if "metadata" not in columns:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE datagenie_messages ADD COLUMN metadata TEXT"))
+        session_columns = {c["name"] for c in inspect(engine).get_columns("datagenie_sessions")}
+        if "owner_id" not in session_columns:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE datagenie_sessions ADD COLUMN owner_id VARCHAR(80) NOT NULL DEFAULT 'local'"))
         _ready_engines.add(key)
     except Exception as exc:
         # The restricted production role cannot issue DDL. Compose creates the
@@ -65,22 +70,25 @@ def ensure_tables() -> None:
         _ready_engines.add(key)
 
 
-def get_or_create(cid: Optional[str]) -> str:
+def get_or_create(cid: Optional[str], owner_id: str = "local", allow_admin: bool = False) -> str:
     ensure_tables()
     nid = cid or f"conv-{uuid.uuid4().hex[:12]}"
     with get_engine().begin() as conn:
-        found = conn.execute(text("SELECT conversation_id FROM datagenie_sessions WHERE conversation_id = :cid"), {"cid": nid}).first()
+        found = conn.execute(text("SELECT owner_id FROM datagenie_sessions WHERE conversation_id = :cid"), {"cid": nid}).first()
+        if found and found[0] != owner_id and not allow_admin:
+            raise PermissionError("This conversation belongs to another principal.")
         if not found:
             now = _now()
             conn.execute(text("""INSERT INTO datagenie_sessions
-                (conversation_id, created_at, updated_at, pending_clarification)
-                VALUES (:cid, :created, :updated, :pending)"""),
-                {"cid": nid, "created": now, "updated": now, "pending": "{}"})
+                (conversation_id, owner_id, created_at, updated_at, pending_clarification)
+                VALUES (:cid, :owner, :created, :updated, :pending)"""),
+                {"cid": nid, "owner": owner_id, "created": now, "updated": now, "pending": "{}"})
     return nid
 
 
-def append(cid: str, role: str, content: str, metadata: Optional[Dict[str, Any]] = None) -> None:
-    get_or_create(cid)
+def append(cid: str, role: str, content: str, metadata: Optional[Dict[str, Any]] = None,
+           owner_id: str = "local", allow_admin: bool = False) -> None:
+    get_or_create(cid, owner_id, allow_admin)
     now = _now()
     with get_engine().begin() as conn:
         conn.execute(text("""INSERT INTO datagenie_messages
@@ -92,8 +100,8 @@ def append(cid: str, role: str, content: str, metadata: Optional[Dict[str, Any]]
                      {"updated": now, "cid": cid})
 
 
-def history(cid: str, limit: int = 50) -> List[Dict[str, Any]]:
-    ensure_tables()
+def history(cid: str, limit: int = 50, owner_id: str = "local", allow_admin: bool = False) -> List[Dict[str, Any]]:
+    get_or_create(cid, owner_id, allow_admin)
     with get_engine().connect() as conn:
         rows = conn.execute(text("""SELECT role, content, metadata FROM datagenie_messages
             WHERE conversation_id = :cid ORDER BY created_at DESC LIMIT :limit"""),
@@ -114,8 +122,10 @@ def set_pending(
     original_question: str = "",
     query_spec: Optional[Dict] = None,
     clarification_context: str = "",
+    owner_id: str = "local",
+    allow_admin: bool = False,
 ) -> None:
-    get_or_create(cid)
+    get_or_create(cid, owner_id, allow_admin)
     pending = {
         "questions": questions,
         "original_question": original_question,
@@ -128,8 +138,8 @@ def set_pending(
             {"pending": json.dumps(pending), "updated": _now(), "cid": cid})
 
 
-def pop_pending(cid: str) -> Dict[str, Any]:
-    ensure_tables()
+def pop_pending(cid: str, owner_id: str = "local", allow_admin: bool = False) -> Dict[str, Any]:
+    get_or_create(cid, owner_id, allow_admin)
     empty: Dict[str, Any] = {"questions": [], "original_question": "", "query_spec": {}, "clarification_context": ""}
     with get_engine().begin() as conn:
         raw = conn.execute(text("SELECT pending_clarification FROM datagenie_sessions WHERE conversation_id = :cid"),

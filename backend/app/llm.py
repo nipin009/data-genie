@@ -1,6 +1,15 @@
-"""Maintained Google GenAI client for planning, SQL generation, and repair."""
+"""Local open-weight LLM client for planning, SQL generation, and repair.
+
+The application speaks Ollama's local HTTP API directly instead of relying on
+a hosted-model SDK. Prompts and schema context therefore stay on the company's
+network and the runtime supports free models such as qwen2.5-coder.
+"""
+import json
 import re
+from functools import lru_cache
 from typing import Any, List, Optional, Type, TypeVar
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 
 from pydantic import BaseModel
 
@@ -10,68 +19,68 @@ from .logging_config import log
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
-def has_llm_key() -> bool:
-    return bool(get_settings().GOOGLE_API_KEY)
+def _ollama_url(path: str) -> str:
+    return get_settings().LLM_BASE_URL.rstrip("/") + path
+
+
+@lru_cache(maxsize=8)
+def _ollama_available(base_url: str, model: str) -> bool:
+    """Cheap, cached readiness check that also verifies the configured model."""
+    try:
+        with urlopen(base_url.rstrip("/") + "/api/tags", timeout=0.25) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        names = {str(item.get("name", "")) for item in payload.get("models", [])}
+        return model in names
+    except (OSError, URLError, ValueError, json.JSONDecodeError):
+        return False
 
 
 def has_llm_runtime() -> bool:
-    """True only when credentials and the maintained Gemini SDK are present."""
-    if not has_llm_key():
-        return False
-    try:
-        from google import genai  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    settings = get_settings()
+    return settings.LLM_PROVIDER == "ollama" and bool(settings.LLM_MODEL) and _ollama_available(
+        settings.LLM_BASE_URL, settings.LLM_MODEL
+    )
 
 
-def _client():
-    from google import genai
-    return genai.Client(api_key=get_settings().GOOGLE_API_KEY)
+def clear_llm_runtime_cache() -> None:
+    """Call after an Ollama model is added or removed in a long-running app."""
+    _ollama_available.cache_clear()
 
 
 def _interaction(prompt: str, response_schema: Optional[dict] = None,
                  model: Optional[str] = None) -> str:
-    """Run one stateless Gemini interaction and return only final text."""
-    from google.genai import types
-
+    """Run one local Ollama chat request and return only the response text."""
     settings = get_settings()
-    # Keep a strong reference for the entire request.  Chaining
-    # ``_client().interactions.create(...)`` lets the short-lived Client be
-    # garbage-collected (and closed) before the SDK sends its HTTP request.
-    client = _client()
-    model_name = model or settings.GEMINI_MODEL
-    kwargs: dict[str, Any] = {"model": model_name, "input": prompt, "store": False}
+    if settings.LLM_PROVIDER != "ollama":
+        raise RuntimeError("No local LLM provider is enabled.")
+    payload: dict[str, Any] = {
+        "model": model or settings.LLM_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "options": {"temperature": 0.1},
+    }
+    # Ollama accepts a JSON Schema here and constrains output to valid JSON.
     if response_schema:
-        kwargs["response_format"] = {
-            "type": "text", "mime_type": "application/json", "schema": response_schema,
-        }
+        payload["format"] = response_schema
+    request = Request(
+        _ollama_url("/api/chat"),
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
     try:
-        interaction = client.interactions.create(**kwargs)
-        return str(getattr(interaction, "output_text", "") or "").strip()
-    except TypeError:
-        # Compatibility for early maintained SDK releases. This path still
-        # never imports the retired google.generativeai package.
-        config: dict[str, Any] = {"temperature": 0.1}
-        if response_schema:
-            config.update({"response_mime_type": "application/json", "response_schema": response_schema})
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(**config),
-        )
-        return str(getattr(response, "text", "") or "").strip()
-    finally:
-        close = getattr(client, "close", None)
-        if callable(close):
-            close()
+        with urlopen(request, timeout=settings.LLM_TIMEOUT_SECONDS) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (OSError, URLError, ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Local Ollama request failed: {exc}") from exc
+    return str((data.get("message") or {}).get("content") or "").strip()
 
 
 def generate_structured(prompt: str, schema: Type[ModelT]) -> ModelT:
-    """Generate and validate a typed model before it can affect SQL."""
+    """Generate and validate typed output before it can affect SQL."""
     raw = _interaction(prompt, schema.model_json_schema())
     if not raw:
-        raise RuntimeError("Gemini returned no structured output")
+        raise RuntimeError("Local model returned no structured output")
     return schema.model_validate_json(raw)
 
 
@@ -110,7 +119,7 @@ SQL:"""
     try:
         return _clean_sql(_interaction(prompt))
     except Exception as exc:
-        log.warning("Gemini SQL generation failed: %s", exc)
+        log.warning("local SQL generation failed: %s", exc)
         if settings.ALLOW_DETERMINISTIC_FALLBACK:
             from .fallback_sql import build_fallback_sql
             return build_fallback_sql(question, schema_context)
@@ -128,7 +137,7 @@ Total rows: {len(rows)}"""
     try:
         return _interaction(prompt) or _grounded(question, columns, rows)
     except Exception as exc:
-        log.warning("Gemini summarize failed: %s", exc)
+        log.warning("local answer generation failed: %s", exc)
         return _grounded(question, columns, rows)
 
 
@@ -154,5 +163,5 @@ Corrected SQL:"""
     try:
         return _clean_sql(_interaction(prompt, model=model))
     except Exception as exc:
-        log.warning("Gemini SQL repair failed: %s", exc)
+        log.warning("local SQL repair failed: %s", exc)
         return ""

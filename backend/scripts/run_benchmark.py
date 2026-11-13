@@ -33,6 +33,9 @@ def main():
         temporary_db = tempfile.TemporaryDirectory(prefix="data-genie-benchmark-")
         args.database_url = f"sqlite:///{os.path.join(temporary_db.name, 'benchmark.db')}"
         args.seed = True
+        # This is the documented self-contained CI mode: force the offline
+        # builder so a local .env cannot turn every case into "unsupported".
+        os.environ["ALLOW_DETERMINISTIC_FALLBACK"] = "true"
     if args.seed and not args.database_url:
         ap.error("--seed requires --database-url, or use --temporary-sqlite")
     if args.database_url:

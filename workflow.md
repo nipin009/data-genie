@@ -9,7 +9,7 @@ flowchart LR
     CLIENT[Client / Frontend] --> API[FastAPI API<br/>main.py]
     API --> SESSION[(Session & audit tables<br/>datagenie_*)]
     API --> GRAPH[LangGraph workflow<br/>graph.py]
-    GRAPH --> GEMINI[Google GenAI SDK / Gemini]
+    GRAPH --> OLLAMA[Local Ollama / open-weight model]
     GRAPH --> PG[(PostgreSQL<br/>dg_* business tables)]
     GRAPH --> API
 ```
@@ -22,7 +22,7 @@ flowchart LR
 flowchart TD
     A[POST /api/chat or /api/chat/stream] --> B[Load or create conversation_id]
     B --> C[Load recent messages and pending clarification]
-    C --> D[Gemini structured intent classification]
+    C --> D[Local model structured intent classification]
 
     D --> E{Intent label}
     E -->|assistant_info| F[Return product help]
@@ -34,10 +34,10 @@ flowchart TD
     E -->|in_scope| L[Build structured query plan and retrieve context]
 
     L --> LINK[Resolve safe live business values and relative dates]
-    LINK --> M[Gemini generates one PostgreSQL SELECT]
+    LINK --> M[Local model generates one PostgreSQL SELECT]
     M --> N[SQLGlot syntax and safety validation]
     N --> O{Valid SQL?}
-    O -->|No, retry available| P[Gemini repair with exact error]
+    O -->|No, retry available| P[Local-model repair with exact error]
     P --> N
     O -->|No, retries exhausted| Q[Safe failure response]
     O -->|Yes| R[Semantic requirement validation]
@@ -71,14 +71,14 @@ Files: `main.py`, `conversation_store.py`
 1. The API receives a message and optional `conversation_id`.
 2. It creates the session if needed and loads recent history from `datagenie_messages`.
 3. If a prior question required clarification, the new answer is combined with the original request and pending questions.
-4. History is included in intent classification and SQL generation so Gemini can resolve follow-ups such as “only Germany,” “compare it with last year,” or “show their columns.”
+4. History is included in intent classification and SQL generation so the local model can resolve follow-ups such as “only Germany,” “compare it with last year,” or “show their columns.”
 5. The final response plus its SQL, result metadata, and latency are persisted for the session/dashboard.
 
 ## 2. Intent decision
 
 Files: `classifier.py`, `llm.py`
 
-Gemini receives the user request, recent messages, and the allowed table names. It returns structured JSON:
+The local model receives the user request, recent messages, and the allowed table names. It returns structured JSON:
 
 ```json
 {
@@ -128,7 +128,7 @@ flowchart LR
     PATH --> META[Add catalog descriptions and enum hints]
     META --> METRIC[Add only applicable metric definitions]
     METRIC --> EXAMPLE[Add a few relevant Question → SQL examples]
-    EXAMPLE --> CONTEXT[Compact Gemini context]
+    EXAMPLE --> CONTEXT[Compact local-model context]
 ```
 
 The context includes explicit join paths. Example:
@@ -152,20 +152,21 @@ Files: `query_spec.py`, `llm.py`
 - filters: dates, status, country, product;
 - output: ranking, Top-N, comparison, trend, detailed rows.
 
-When Gemini is configured, the service first requests a typed structured plan (metrics, dimensions, literal filters, outputs, and ranking) and merges it with deterministic requirements. A safe live-value linker searches only reflected, non-sensitive text/enumeration columns for unambiguous matches, such as `Books` → `dg_categories.category_name`. Relative dates such as "last month" become a concrete server-side date range.
+When a local Ollama model is configured, the service first requests a typed structured plan (metrics, dimensions, literal filters, outputs, and ranking) and merges it with deterministic requirements. A safe live-value linker searches only reflected, non-sensitive text/enumeration columns for unambiguous matches, such as `Books` → `dg_categories.category_name`. Relative dates such as "last month" become a concrete server-side date range.
 
-Gemini receives the compact retrieved context, resolved filters, permitted joins, business definitions, examples, recent conversation, and the question. It must return exactly one PostgreSQL `SELECT` statement with no explanation.
+The local model receives the compact retrieved context, resolved filters, permitted joins, business definitions, examples, recent conversation, and the question. It must return exactly one PostgreSQL `SELECT` statement with no explanation.
 
 Generic SQL generation requires configuration in the root `.env`:
 
 ```env
-GOOGLE_API_KEY=your_key
-GEMINI_MODEL=gemini-3.5-flash-lite
+LLM_PROVIDER=ollama
+LLM_BASE_URL=http://127.0.0.1:11434
+LLM_MODEL=qwen2.5-coder:7b
 ```
 
-If Gemini is unavailable, the backend supports only the documented, deterministic demo
+If Ollama is unavailable, the backend supports only the documented, deterministic demo
 templates when `ALLOW_DETERMINISTIC_FALLBACK=true`; it declines unsupported requests
-rather than substituting an unrelated query. General Text-to-SQL requires Gemini.
+rather than substituting an unrelated query. General Text-to-SQL requires a configured local model.
 
 ## 5. SQL safety validation
 
@@ -187,7 +188,7 @@ flowchart TD
     DATA -->|No| ERR
     DATA -->|Yes| LIMIT[Add or clamp LIMIT]
     LIMIT --> SAFE[Safe SQL]
-    ERR --> REPAIR[Provide exact error to Gemini repair]
+    ERR --> REPAIR[Provide exact error to local-model repair]
 ```
 
 The validator rejects `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `TRUNCATE`, `CREATE`, grants, revokes, multiple statements, unknown objects, unsafe functions, and direct restricted personal/payment fields. It also enforces a maximum row limit.
@@ -198,7 +199,7 @@ The validator rejects `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `TRUNCATE`,
 
 Files: `graph.py`, `llm.py`
 
-If parsing, validation, semantic checks, or execution fails, Gemini receives:
+If parsing, validation, semantic checks, or execution fails, the local model receives:
 
 - the original question;
 - the failed SQL;
@@ -259,7 +260,7 @@ The ordinary chat graph remains read-only. Writes use separate admin endpoints a
 ```mermaid
 flowchart LR
     A[Admin instruction] --> B[POST /api/admin/mutations/preview]
-    B --> C[Gemini proposes one mutation]
+    B --> C[Local model proposes one mutation]
     C --> D[Mutation safety validation]
     D --> E[Short-lived proposal: SQL, summary, risk, proposal ID]
     E --> F[Human inspects proposal]
@@ -286,8 +287,8 @@ Allowed mutations are one `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `ALTER T
 | --- | --- |
 | `main.py` | FastAPI endpoints, SSE, session/audit orchestration |
 | `graph.py` | LangGraph nodes, routing, retries, terminal outcomes |
-| `classifier.py` | Gemini structured intent classification |
-| `llm.py` | Gemini SQL generation, repair, optional summary |
+| `classifier.py` | Local-model structured intent classification |
+| `llm.py` | Ollama SQL generation, repair, optional summary |
 | `schema_introspection.py` | SQLAlchemy reflection, schema cache, FK join graph |
 | `schema_catalog.py` | Table/column business metadata and enum hints |
 | `schema_retrieval.py` | Context selection and join-path retrieval |
