@@ -1,5 +1,5 @@
 """Pydantic API schemas."""
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -33,9 +33,17 @@ class ChatResponse(BaseModel):
     clarification_questions: List[str] = []
     selected_tables: List[str] = []
     validation_error: Optional[str] = None
+    assistant_message_id: Optional[str] = None
+
+
+class FeedbackRequest(BaseModel):
+    message_id: str = Field(..., min_length=1, max_length=40)
+    rating: Literal["up", "down"]
+    comment: Optional[str] = Field(default=None, max_length=1000)
 
 
 class HistoryMessage(BaseModel):
+    message_id: Optional[str] = None
     role: str
     content: str
     metadata: Optional[Dict[str, Any]] = None

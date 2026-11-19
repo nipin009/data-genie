@@ -25,6 +25,13 @@ export async function postClarify(conversationId: string, answers: string): Prom
   return res.json();
 }
 
+export async function postFeedback(messageId: string, rating: "up" | "down", comment?: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/feedback`, {
+    method: "POST", headers: headers(), body: JSON.stringify({ message_id: messageId, rating, comment }),
+  });
+  if (!res.ok) throw new Error(`Feedback failed: ${res.status} ${await res.text()}`);
+}
+
 export async function getDashboardSessions(): Promise<DashboardSession[]> {
   const res = await fetch(`${API_BASE}/api/dashboard/sessions`, { headers: authHeaders() });
   if (!res.ok) throw new Error(`Could not load sessions: ${res.status}`);

@@ -35,12 +35,13 @@ export default function DashboardPanel({ onClose, onOpenSession }: { onClose: ()
         {loading && <p className="p-4 text-sm text-slate-400">Loading dashboard…</p>}
         {error && <p className="m-4 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-200">{error}</p>}
         {!loading && !error && <div className="flex flex-1 flex-col gap-4 overflow-auto p-4">
-          {metrics && <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+          {metrics && <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
             <Metric label="Requests" value={metrics.window_requests} detail={`latest ${metrics.window_size}`} />
             <Metric label="Failures" value={metrics.failed_requests} detail={`${(metrics.failure_rate * 100).toFixed(1)}% rate`} danger={metrics.failed_requests > 0} />
             <Metric label="Successes" value={metrics.successful_requests} detail="audited requests" />
             <Metric label="Avg latency" value={formatMs(metrics.avg_latency_ms)} detail="completed requests" />
             <Metric label="p95 latency" value={formatMs(metrics.p95_latency_ms)} detail="nearest-rank p95" />
+            <Metric label="Helpful answers" value={`${metrics.positive_feedback}/${metrics.positive_feedback + metrics.negative_feedback}`} detail={metrics.feedback_score === null ? "no feedback yet" : `${(metrics.feedback_score * 100).toFixed(0)}% positive`} />
           </section>}
           {metrics && <p className="text-xs text-slate-400">Workflow outcomes: {Object.entries(metrics.classification_counts).map(([name, count]) => `${name}: ${count}`).join(" · ") || "no requests yet"}</p>}
           <div className="grid flex-1 gap-4 overflow-auto lg:grid-cols-3">

@@ -21,7 +21,8 @@ from .config import get_settings
 from .graph import get_schema_snapshot, run_question
 from .logging_config import log, setup_logging
 from .schemas import (ChatRequest, ChatResponse, ChartSpec, ClarifyRequest, ConversationHistory,
-                      MutationPreviewRequest, MutationPreviewResponse, MutationConfirmRequest, MutationConfirmResponse)
+                      FeedbackRequest, MutationPreviewRequest, MutationPreviewResponse,
+                      MutationConfirmRequest, MutationConfirmResponse)
 
 settings = get_settings()
 setup_logging(settings.LOG_LEVEL)
@@ -60,7 +61,7 @@ async def api_auth(request, call_next):
     return await call_next(request)
 
 
-def _to_response(cid: str, result: dict) -> ChatResponse:
+def _to_response(cid: str, result: dict, assistant_message_id: Optional[str] = None) -> ChatResponse:
     chart = result.get("chart") or {"type": "table"}
     return ChatResponse(
         conversation_id=cid,
@@ -76,6 +77,7 @@ def _to_response(cid: str, result: dict) -> ChatResponse:
         clarification_questions=result.get("clarification_questions") or [],
         selected_tables=result.get("selected_tables") or [],
         validation_error=result.get("validation_error"),
+        assistant_message_id=assistant_message_id,
     )
 
 
@@ -185,6 +187,18 @@ def api_schema():
         raise HTTPException(500, f"schema introspection failed: {e}")
 
 
+@app.get("/api/data-freshness")
+def data_freshness():
+    """Report the latest observed business timestamp for every approved table."""
+    try:
+        from .data_freshness import collect_freshness
+        from .db import get_engine
+        return {"tables": collect_freshness(get_schema_snapshot(), get_engine())}
+    except Exception as exc:
+        log.exception("data freshness endpoint failed")
+        raise HTTPException(500, f"data freshness inspection failed: {exc}")
+
+
 @app.get("/api/dashboard/sessions")
 def dashboard_sessions(limit: int = Query(50, ge=1, le=200)):
     return {"sessions": store.dashboard_sessions(limit)}
@@ -199,6 +213,19 @@ def dashboard_logs(limit: int = Query(100, ge=1, le=500)):
 def dashboard_metrics(limit: int = Query(1000, ge=1, le=5000)):
     """Aggregated request health for the admin operations dashboard."""
     return store.dashboard_metrics(limit)
+
+
+@app.post("/api/feedback")
+def feedback(req: FeedbackRequest, request: Request):
+    """Store a user's up/down quality signal for one assistant response."""
+    try:
+        store.record_feedback(req.message_id, req.rating, req.comment, request.state.principal,
+                              allow_admin=request.state.role == "admin")
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    return {"status": "recorded"}
 
 
 @app.post("/api/chat", response_model=ChatResponse)
@@ -228,9 +255,9 @@ def chat(req: ChatRequest, request: Request):
                           pending.get("original_question") or req.message, result.get("query_spec"),
                           pending.get("clarification_context", "") + ("\n" if pending.get("clarification_context") else "") + req.message,
                           owner_id=owner)
-    store.append(cid, "assistant", result.get("answer", ""), result, owner_id=owner)
+    assistant_message_id = store.append(cid, "assistant", result.get("answer", ""), result, owner_id=owner)
     _audit(cid, req.message, result, started)
-    return _to_response(cid, result)
+    return _to_response(cid, result, assistant_message_id)
 
 
 @app.post("/api/clarify", response_model=ChatResponse)
@@ -258,9 +285,9 @@ def clarify(req: ClarifyRequest, request: Request):
         all_answers = prior + ("\n" if prior else "") + req.answers
         store.set_pending(cid, result.get("clarification_questions", []),
                           pending.get("original_question", ""), result.get("query_spec"), all_answers, owner_id=owner)
-    store.append(cid, "assistant", result.get("answer", ""), result, owner_id=owner)
+    assistant_message_id = store.append(cid, "assistant", result.get("answer", ""), result, owner_id=owner)
     _audit(cid, req.answers, result, started)
-    return _to_response(cid, result)
+    return _to_response(cid, result, assistant_message_id)
 
 
 @app.get("/api/history/{cid}", response_model=ConversationHistory)
@@ -308,9 +335,9 @@ def chat_stream(req: ChatRequest, request: Request):
             yield send("status", {"stage": "clarification_needed"})
         else:
             yield send("status", {"stage": "answering"})
-        store.append(cid, "assistant", result.get("answer", ""), result, owner_id=owner)
+        assistant_message_id = store.append(cid, "assistant", result.get("answer", ""), result, owner_id=owner)
         _audit(cid, req.message, result, started)
-        resp = _to_response(cid, result).model_dump()
+        resp = _to_response(cid, result, assistant_message_id).model_dump()
         yield send("final", resp)
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
