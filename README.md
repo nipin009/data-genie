@@ -20,7 +20,8 @@ User → Next.js chat UI → POST /api/chat ─┐
 - **Semantic planning**: every in-scope request is converted to a typed QuerySpec (metrics, dimensions, filters, required outputs and ranking). With a local Ollama model running, structured planning broadens coverage beyond templates; safe live-value linking binds phrases such as category, product, country, or status values to inspected columns. Relative dates such as "last month" are resolved deterministically. SQL which omits a bound requirement is repaired or declined.
 - **Grounded answers**: `answer.py` / optional local summarizer only uses returned rows; empty results get an honest "no matching data" message.
 - **Auto charts**: deterministic `visualization.py` (line for time series, bar for categories, pie for small shares, table otherwise) with reason string; UI offers chart/table switch, CSV export, filter/sort/pagination.
-- **Observability**: structured logging, persistent request audit records, and an admin metrics summary (request count, failure rate, average/p95 latency, and workflow classifications).
+- **Observability and quality loop**: structured logging, persistent request audit records, per-answer 👍/👎 feedback, and an admin metrics summary (request count, failure rate, latency, workflow classifications, and feedback score).
+- **Data freshness**: a read-only freshness endpoint reports the most recent timestamp in each approved analytics table, so downstream dashboards can show whether source data is current.
 
 ## Quickstart (Postgres local_db, no Docker)
 
@@ -72,6 +73,8 @@ docker compose exec -T db psql -U datagenie -d datagenie -f /docker-entrypoint-i
 - `POST /api/clarify` `{conversation_id, answers}` → re-runs workflow with merged context
 - `GET /api/history/{id}`, `GET /api/schema`, `GET /healthz`
 - `GET /api/dashboard/sessions`, `GET /api/dashboard/logs`, `GET /api/dashboard/metrics` → persistent memory, request audit data, and operational monitoring shown in the admin dashboard
+- `POST /api/feedback` `{message_id, rating: "up"|"down", comment?}` → owner-scoped response-quality signal; a later rating replaces the earlier one
+- `GET /api/data-freshness` → latest observed business timestamp for each approved `dg_*` table
 - `POST /api/admin/mutations/preview` → admin-only proposal for one `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `ALTER TABLE`, or `DROP TABLE`; does not execute SQL
 - `POST /api/admin/mutations/confirm` → applies that exact short-lived proposal only after `confirmation: "APPLY"`
 

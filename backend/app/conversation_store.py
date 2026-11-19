@@ -44,8 +44,17 @@ def ensure_tables() -> None:
             classification VARCHAR(40), sql_text TEXT, selected_tables TEXT, row_count INTEGER,
             latency_ms INTEGER, status VARCHAR(20) NOT NULL, error_text TEXT, created_at TIMESTAMP NOT NULL
         )""",
+        """CREATE TABLE IF NOT EXISTS datagenie_feedback (
+            feedback_id VARCHAR(40) PRIMARY KEY,
+            message_id VARCHAR(40) NOT NULL UNIQUE REFERENCES datagenie_messages(message_id) ON DELETE CASCADE,
+            rating VARCHAR(10) NOT NULL,
+            comment TEXT,
+            created_at TIMESTAMP NOT NULL,
+            updated_at TIMESTAMP NOT NULL
+        )""",
         "CREATE INDEX IF NOT EXISTS idx_datagenie_messages_session ON datagenie_messages(conversation_id, created_at)",
         "CREATE INDEX IF NOT EXISTS idx_datagenie_logs_created ON datagenie_request_logs(created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_datagenie_feedback_message ON datagenie_feedback(message_id)",
     ]
     try:
         with engine.begin() as conn:
@@ -87,23 +96,25 @@ def get_or_create(cid: Optional[str], owner_id: str = "local", allow_admin: bool
 
 
 def append(cid: str, role: str, content: str, metadata: Optional[Dict[str, Any]] = None,
-           owner_id: str = "local", allow_admin: bool = False) -> None:
+           owner_id: str = "local", allow_admin: bool = False) -> str:
     get_or_create(cid, owner_id, allow_admin)
     now = _now()
+    message_id = uuid.uuid4().hex
     with get_engine().begin() as conn:
         conn.execute(text("""INSERT INTO datagenie_messages
             (message_id, conversation_id, role, content, metadata, created_at)
             VALUES (:id, :cid, :role, :content, :metadata, :created)"""),
-            {"id": uuid.uuid4().hex, "cid": cid, "role": role, "content": content,
+            {"id": message_id, "cid": cid, "role": role, "content": content,
              "metadata": json.dumps(metadata) if metadata else None, "created": now})
         conn.execute(text("UPDATE datagenie_sessions SET updated_at = :updated WHERE conversation_id = :cid"),
                      {"updated": now, "cid": cid})
+    return message_id
 
 
 def history(cid: str, limit: int = 50, owner_id: str = "local", allow_admin: bool = False) -> List[Dict[str, Any]]:
     get_or_create(cid, owner_id, allow_admin)
     with get_engine().connect() as conn:
-        rows = conn.execute(text("""SELECT role, content, metadata FROM datagenie_messages
+        rows = conn.execute(text("""SELECT message_id, role, content, metadata FROM datagenie_messages
             WHERE conversation_id = :cid ORDER BY created_at DESC LIMIT :limit"""),
             {"cid": cid, "limit": limit}).mappings().all()
     messages = []
@@ -112,7 +123,7 @@ def history(cid: str, limit: int = 50, owner_id: str = "local", allow_admin: boo
             metadata = json.loads(row["metadata"]) if row["metadata"] else None
         except (TypeError, json.JSONDecodeError):
             metadata = None
-        messages.append({"role": row["role"], "content": row["content"], "metadata": metadata})
+        messages.append({"message_id": row["message_id"], "role": row["role"], "content": row["content"], "metadata": metadata})
     return messages
 
 
@@ -165,6 +176,30 @@ def log_request(conversation_id: str, request_text: str, result: Optional[Dict[s
              "classification": result.get("classification"), "sql": result.get("sql"),
              "tables": json.dumps(result.get("selected_tables") or []), "rows": result.get("row_count", 0),
              "latency": latency_ms, "status": "error" if error else "ok", "error": error, "created": _now()})
+
+
+def record_feedback(message_id: str, rating: str, comment: Optional[str], owner_id: str = "local",
+                    allow_admin: bool = False) -> None:
+    """Upsert one owner-scoped quality signal for an assistant response."""
+    ensure_tables()
+    if rating not in {"up", "down"}:
+        raise ValueError("rating must be 'up' or 'down'")
+    with get_engine().begin() as conn:
+        message = conn.execute(text("""SELECT s.owner_id, m.role FROM datagenie_messages m
+            JOIN datagenie_sessions s ON s.conversation_id = m.conversation_id
+            WHERE m.message_id = :message_id"""), {"message_id": message_id}).mappings().first()
+        if not message or message["role"] != "assistant":
+            raise ValueError("Assistant response not found.")
+        if message["owner_id"] != owner_id and not allow_admin:
+            raise PermissionError("This response belongs to another principal.")
+        now = _now()
+        conn.execute(text("""INSERT INTO datagenie_feedback
+            (feedback_id, message_id, rating, comment, created_at, updated_at)
+            VALUES (:id, :message_id, :rating, :comment, :created, :updated)
+            ON CONFLICT(message_id) DO UPDATE SET rating = excluded.rating,
+              comment = excluded.comment, updated_at = excluded.updated_at"""),
+            {"id": uuid.uuid4().hex, "message_id": message_id, "rating": rating,
+             "comment": comment or None, "created": now, "updated": now})
 
 
 def dashboard_sessions(limit: int = 50) -> List[Dict[str, Any]]:
@@ -224,12 +259,20 @@ def dashboard_metrics(limit: int = 1000) -> Dict[str, Any]:
             {"limit": limit}).mappings().all()
     metrics = summarize_request_logs([dict(row) for row in rows])
     metrics["window_size"] = limit
+    with get_engine().connect() as conn:
+        feedback = conn.execute(text("SELECT rating, COUNT(*) AS count FROM datagenie_feedback GROUP BY rating")).mappings().all()
+    feedback_counts = {str(row["rating"]): int(row["count"]) for row in feedback}
+    metrics["positive_feedback"] = feedback_counts.get("up", 0)
+    metrics["negative_feedback"] = feedback_counts.get("down", 0)
+    total_feedback = metrics["positive_feedback"] + metrics["negative_feedback"]
+    metrics["feedback_score"] = round(metrics["positive_feedback"] / total_feedback, 4) if total_feedback else None
     return metrics
 
 
 def clear_all() -> None:
     ensure_tables()
     with get_engine().begin() as conn:
+        conn.execute(text("DELETE FROM datagenie_feedback"))
         conn.execute(text("DELETE FROM datagenie_request_logs"))
         conn.execute(text("DELETE FROM datagenie_messages"))
         conn.execute(text("DELETE FROM datagenie_sessions"))

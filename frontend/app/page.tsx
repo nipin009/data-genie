@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { ChatMessage, ChatResponsePayload, HistoryMessagePayload } from "../lib/types";
-import { getHistory, postChat, postClarify, streamChat } from "../lib/api";
+import { getHistory, postChat, postClarify, postFeedback, streamChat } from "../lib/api";
 import ChatMessageView from "../components/ChatMessage";
 import DashboardPanel from "../components/DashboardPanel";
 
@@ -21,6 +21,7 @@ function toMsg(r: ChatResponsePayload): ChatMessage {
     rowCount: r.row_count, truncated: r.truncated, chart: r.chart,
     clarificationQuestions: r.clarification_questions, selectedTables: r.selected_tables,
     validationError: r.validation_error, view: "chart",
+    feedbackMessageId: r.assistant_message_id,
   };
 }
 
@@ -33,6 +34,7 @@ function historyToMsg(message: HistoryMessagePayload, index: number): ChatMessag
     rows: metadata.rows, rowCount: metadata.row_count, truncated: metadata.truncated,
     chart: metadata.chart, clarificationQuestions: metadata.clarification_questions,
     selectedTables: metadata.selected_tables, validationError: metadata.validation_error, view: "chart",
+    feedbackMessageId: message.message_id,
   };
 }
 
@@ -109,6 +111,16 @@ export default function ChatPage() {
     }
   }
 
+  async function submitFeedback(messageId: string, rating: "up" | "down") {
+    try {
+      await postFeedback(messageId, rating);
+      setMessages((current) => current.map((message) => message.feedbackMessageId === messageId
+        ? { ...message, feedbackRating: rating } : message));
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
   return (
     <main className="mx-auto flex h-screen max-w-3xl flex-col px-4">
       <header className="flex items-center gap-3 border-b border-slate-800 py-4">
@@ -141,7 +153,8 @@ export default function ChatPage() {
         {messages.map((m) => (
           <ChatMessageView key={m.id} msg={m} conversationId={convId || ""}
             onResolved={(nm) => setMessages((prev) => [...prev, nm])}
-            onSwitchView={(id, v) => setMessages((prev) => prev.map((x) => x.id === id ? { ...x, view: v } : x))} />
+            onSwitchView={(id, v) => setMessages((prev) => prev.map((x) => x.id === id ? { ...x, view: v } : x))}
+            onFeedback={submitFeedback} />
         ))}
         {loading && (
           <div className="flex items-center gap-2 text-sm text-slate-400">

@@ -127,6 +127,25 @@ def test_dashboard_metrics_summarize_audited_requests(client):
     assert metrics["classification_counts"]["schema_request"] >= 1
 
 
+def test_feedback_is_scoped_to_an_assistant_response_and_appears_in_metrics(client):
+    chat = client.post("/api/chat", json={"message": "Give table names only"}).json()
+    message_id = chat["assistant_message_id"]
+    assert message_id
+    response = client.post("/api/feedback", json={"message_id": message_id, "rating": "up"})
+    assert response.status_code == 200
+    metrics = client.get("/api/dashboard/metrics").json()
+    assert metrics["positive_feedback"] >= 1
+    assert metrics["feedback_score"] is not None
+
+
+def test_data_freshness_only_reports_approved_analytics_tables(client):
+    response = client.get("/api/data-freshness")
+    assert response.status_code == 200
+    tables = response.json()["tables"]
+    assert any(item["table"] == "dg_orders" for item in tables)
+    assert all(item["table"].startswith("dg_") for item in tables)
+
+
 def test_in_scope_executes_grounded(client):
     r = client.post("/api/chat", json={"message": "What was total revenue and order count in 2024?"})
     body = r.json()

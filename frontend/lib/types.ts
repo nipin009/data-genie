@@ -33,6 +33,8 @@ export interface ChatMessage {
   clarificationQuestions?: string[];
   selectedTables?: string[];
   validationError?: string | null;
+  feedbackMessageId?: string | null;
+  feedbackRating?: "up" | "down";
   view?: "chart" | "table";
 }
 
@@ -49,9 +51,11 @@ export interface ChatResponsePayload {
   clarification_questions: string[];
   selected_tables: string[];
   validation_error?: string | null;
+  assistant_message_id?: string | null;
 }
 
 export interface HistoryMessagePayload {
+  message_id?: string | null;
   role: "user" | "assistant";
   content: string;
   metadata?: Partial<ChatResponsePayload> | null;
@@ -85,4 +89,7 @@ export interface DashboardMetrics {
   avg_latency_ms: number | null;
   p95_latency_ms: number | null;
   classification_counts: Record<string, number>;
+  positive_feedback: number;
+  negative_feedback: number;
+  feedback_score: number | null;
 }
