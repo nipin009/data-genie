@@ -91,6 +91,8 @@ python -m scripts.run_benchmark --temporary-sqlite --output benchmark_results.js
 
 Benchmark `benchmark/questions.yaml` (18 questions): joins, aggregations, edge cases (empty result, failed payments, return rate), ambiguity (must clarify, no SQL), unsupported (DELETE, forecast), irrelevant (joke, capital). It reports classification, row behaviour, and a required-SQL contract; it is a regression suite, not a claim of universal natural-language accuracy.
 
+For reviewed cases, add a read-only `reference_sql` to a benchmark question to compare the returned columns and rows against an independently reviewed query on the same dataset. Set `ordered: true` when row order is part of the answer. Truncated results fail comparison. Use `--fail-on-error` to make failures exit nonzero in CI. Only use trusted, reviewed benchmark files; reference SQL executes against the selected database. A null `result_accuracy` means no reference cases were scored, not that answers are correct. Run the actual production model and representative PostgreSQL data separately from the offline SQLite fallback benchmark.
+
 ## Config (env)
 
 | Var | Default | Purpose |
