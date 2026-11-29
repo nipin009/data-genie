@@ -14,8 +14,21 @@ import yaml
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from app.db import reset_engine  # noqa: E402
+from app.db import execute_readonly_sql, reset_engine  # noqa: E402
 from app.graph import reset_schema_cache, run_question  # noqa: E402
+from app.sql_validation import validate_sql  # noqa: E402
+
+
+def compare_results(actual, expected, ordered=False):
+    """Compare complete result sets, including column names and duplicate rows."""
+    if actual.get("truncated") or expected.get("truncated"):
+        return False
+    if actual.get("columns") != expected.get("columns"):
+        return False
+    def canonical(rows):
+        return [json.dumps(row, sort_keys=True, default=str) for row in rows]
+    left, right = canonical(actual.get("rows", [])), canonical(expected.get("rows", []))
+    return left == right if ordered else sorted(left) == sorted(right)
 
 
 def main():
@@ -23,6 +36,7 @@ def main():
     ap.add_argument("--database-url", default=None)
     ap.add_argument("--output", default="benchmark_results.json")
     ap.add_argument("--questions-file", default=None, help="Optional YAML corpus, e.g. benchmark/evaluation_questions.yaml")
+    ap.add_argument("--fail-on-error", action="store_true", help="Exit nonzero if a scored case fails or a case errors.")
     ap.add_argument("--seed", action="store_true",
                     help="Seed the target database before running (recreates only dg_-prefixed tables).")
     ap.add_argument("--temporary-sqlite", action="store_true",
@@ -68,7 +82,9 @@ def main():
             if expect_rows == "none":
                 rows_ok = out.get("row_count", 0) == 0 or out.get("classification") in ("ambiguous", "unrelated", "unsupported")
             elif expect_rows == "some":
-                rows_ok = out.get("row_count", 0) > 0 or out.get("classification") == "ambiguous"
+                rows_ok = out.get("row_count", 0) > 0
+            elif expect_rows == "any":
+                rows_ok = True
             sql_low = (out.get("sql") or "").lower()
             required = [x.lower() for x in item.get("expect_sql_all", [])]
             alternatives = [[x.lower() for x in group] for group in item.get("expect_sql_any", [])]
@@ -78,9 +94,21 @@ def main():
             if expected_class in ("ambiguous", "unrelated", "unsupported", "not_in_schema"):
                 sql_ok = not bool(out.get("sql"))
                 sql_scored = True
+            result_ok = None
+            if item.get("reference_sql"):
+                from app.graph import get_schema_snapshot
+                from app.config import get_settings
+                snapshot = get_schema_snapshot()
+                known = {t.name: [c.name for c in t.columns] for t in snapshot.tables.values()}
+                checked = validate_sql(item["reference_sql"], known, get_settings().MAX_ROWS, join_edges=snapshot.join_edges)
+                if not checked.ok:
+                    raise ValueError(f"Invalid reference SQL: {checked.error}")
+                expected = execute_readonly_sql(checked.fixed_sql or item["reference_sql"])
+                result_ok = compare_results(out, expected, item.get("ordered", False))
             scored = ok_class is not None and rows_ok is not None and sql_ok is not None
             results.append({"id": item["id"], "question": q, "pass_class": ok_class,
                             "pass_rows": rows_ok, "pass_sql": sql_ok, "scored": scored,
+                            "pass_result": result_ok,
                             "classification": out.get("classification"),
                             "execution_success": bool(out.get("sql")) and not bool(out.get("validation_error")),
                             "expected_sql_task": expected_class == "in_scope",
@@ -88,7 +116,7 @@ def main():
                             "sql": (out.get("sql") or "")[:300], "latency_s": latency,
                             "category": item.get("category")})
         except Exception as e:
-            results.append({"id": item["id"], "question": q, "error": str(e), "pass_class": False, "pass_rows": False})
+            results.append({"id": item["id"], "question": q, "error": str(e), "pass_class": False, "pass_rows": False, "scored": True})
     n = len(results)
     def score_rate(field):
         scored = [r[field] for r in results if r.get(field) is not None]
@@ -106,19 +134,21 @@ def main():
     irrelevant = [r for r in results if r.get("category") == "irrelevant"]
     summary = {"total": n, "fully_scored_cases": sum(r["scored"] for r in results),
                "class_accuracy": pc, "rows_ok_rate": pr,
-               "sql_contract_rate": ps, "sql_validity_rate": ps,
+               "sql_contract_rate": ps, "result_accuracy": score_rate("pass_result"),
                "execution_success_rate": execution, "execution_scored_cases": len(expected_sql_tasks),
                "clarification_accuracy": score_rate_for_category(clarification),
                "irrelevant_handling_accuracy": score_rate_for_category(irrelevant),
                "avg_latency_s": round(sum(r.get("latency_s", 0) for r in results) / max(n, 1), 3)}
     print(json.dumps(summary, indent=2))
     for r in results:
-        flag = "UNSCORED" if not r["scored"] else ("PASS" if (r.get("pass_class") and r.get("pass_rows") and r.get("pass_sql")) else "FAIL")
+        flag = "UNSCORED" if not r["scored"] else ("PASS" if (r.get("pass_class") and r.get("pass_rows") and r.get("pass_sql") and r.get("pass_result") is not False and not r.get("error")) else "FAIL")
         print(f"[{flag}] {r['id']} ({r.get('category')}) class={r.get('classification')} rows={r.get('row_count')} {r.get('latency_s', '?')}s")
         print(f"      Q: {r['question']}")
     with open(args.output, "w") as f:
         json.dump({"summary": summary, "results": results}, f, indent=2)
     print(f"Wrote {args.output}")
+    if args.fail_on_error and any(r.get("error") or (r.get("scored") and not (r.get("pass_class") and r.get("pass_rows") and r.get("pass_sql") and r.get("pass_result") is not False)) for r in results):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
