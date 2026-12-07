@@ -21,6 +21,7 @@ export interface SchemaPayload {
 
 export interface ChatMessage {
   id: string;
+  model?: string | null;
   role: "user" | "assistant";
   content: string;
   classification?: string;
@@ -51,6 +52,11 @@ export interface ChatResponsePayload {
   clarification_questions: string[];
   selected_tables: string[];
   validation_error?: string | null;
+  error_code?: string | null;
+  warnings?: string[];
+  cached?: boolean;
+  request_id?: string | null;
+  model?: string | null;
   assistant_message_id?: string | null;
 }
 
@@ -92,4 +98,38 @@ export interface DashboardMetrics {
   positive_feedback: number;
   negative_feedback: number;
   feedback_score: number | null;
+  p50_latency_ms?: number | null;
+  blocked_by_code?: Record<string, number>;
+  block_rate?: number;
+  guardrail_events?: Record<string, number>;
+  repair_success_rate?: number | null;
+  cache_hit_rate?: number;
+  avg_llm_calls?: number | null;
+  node_latency_ms?: Record<string, { p50: number | null; p95: number | null }>;
+}
+
+export type ModelProvider = "ollama" | "gemini";
+
+export interface ModelOption {
+  id: ModelProvider;
+  label: string;
+  model: string;
+  available: boolean;
+  reason: string;
+  default: boolean;
+}
+
+export interface DomainPayload {
+  name: string;
+  subject: string;
+  summary: string;
+  example_questions: string[];
+  tables: number;
+  as_of: string | null;
+}
+
+export interface ModelsPayload {
+  default: ModelProvider | "none";
+  switchable: boolean;
+  models: ModelOption[];
 }

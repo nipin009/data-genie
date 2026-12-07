@@ -3,12 +3,25 @@
 Never invents numbers: every figure is extracted from rows. Handles empty
 results, single KPIs, grouped breakdowns, and row listings.
 """
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Dict, List, Optional
 
 
+_CENT = Decimal("0.01")
+
+
 def _fmt(v) -> str:
+    """Two decimals, rounded half-up from the value as printed, not its binary float.
+
+    753644.965 stored as a float is 753644.96499..., which ``f"{v:.2f}"`` turns
+    into .96; money must read .97.
+    """
+    if isinstance(v, Decimal):
+        return f"{v.quantize(_CENT, rounding=ROUND_HALF_UP):,}"
     if isinstance(v, float):
-        return f"{v:,.2f}"
+        if v != v or v in (float("inf"), float("-inf")):
+            return str(v)
+        return f"{Decimal(repr(v)).quantize(_CENT, rounding=ROUND_HALF_UP):,}"
     if isinstance(v, int):
         return f"{v:,}"
     return str(v)
@@ -16,6 +29,8 @@ def _fmt(v) -> str:
 
 def grounded_answer(question: str, columns: List[str], rows: List[Dict], chart: Optional[Dict] = None) -> str:
     n = len(rows)
+    if n and all(v is None for r in rows for v in r.values()):
+        n = 0  # e.g. SUM over no rows returns a single NULL
     if n == 0:
         return ("I found no matching data for that question. Try widening the date range, "
                 "removing a filter, or checking the spelling of names.")

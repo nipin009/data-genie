@@ -20,7 +20,7 @@ export default function ClarificationCard({ msg, conversationId, onResolved }: {
         classification: r.classification, sql: r.sql, columns: r.columns,
         rows: r.rows, rowCount: r.row_count, truncated: r.truncated, chart: r.chart,
         clarificationQuestions: r.clarification_questions, selectedTables: r.selected_tables,
-        validationError: r.validation_error, view: "chart",
+        validationError: r.validation_error ?? (r.error_code ? `Guardrail: ${r.error_code}` : null), view: "chart",
       });
       setDraft("");
     } catch (e: unknown) {
@@ -36,7 +36,7 @@ export default function ClarificationCard({ msg, conversationId, onResolved }: {
       </ul>
       <div className="mt-2 flex gap-2">
         <input value={draft} onChange={(e) => setDraft(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()}
-          placeholder="e.g. Top 5 by revenue for 2024-01-01 to 2024-12-31, grouped by month"
+          placeholder="e.g. top 5 only, for 2002, grouped by month"
           className="flex-1 rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-sm outline-none focus:border-amber-300" />
         <button onClick={submit} disabled={busy || !draft.trim()}
           className="rounded-lg bg-amber-400 px-3 py-2 text-sm font-semibold text-slate-900 disabled:opacity-50">
@@ -45,7 +45,7 @@ export default function ClarificationCard({ msg, conversationId, onResolved }: {
       </div>
       {err && <p className="mt-1 text-xs text-red-300">{err}</p>}
       <div className="mt-2 flex flex-wrap gap-1">
-        {["Top 5 by revenue in 2024", "Last 30 days, grouped by month", "By product category"].map((s) => (
+        {["Top 5 only", "For last year", "Grouped by month"].map((s) => (
           <button key={s} onClick={() => setDraft(s)}
             className="rounded-full border border-amber-300/40 px-2 py-0.5 text-xs text-amber-100 hover:bg-amber-300/20">{s}</button>
         ))}

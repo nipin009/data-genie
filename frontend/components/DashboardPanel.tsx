@@ -43,6 +43,14 @@ export default function DashboardPanel({ onClose, onOpenSession }: { onClose: ()
             <Metric label="p95 latency" value={formatMs(metrics.p95_latency_ms)} detail="nearest-rank p95" />
             <Metric label="Helpful answers" value={`${metrics.positive_feedback}/${metrics.positive_feedback + metrics.negative_feedback}`} detail={metrics.feedback_score === null ? "no feedback yet" : `${(metrics.feedback_score * 100).toFixed(0)}% positive`} />
           </section>}
+          {metrics && <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <Metric label="Guardrail blocks" value={Object.values(metrics.blocked_by_code ?? {}).reduce((a, b) => a + b, 0)} detail={`${((metrics.block_rate ?? 0) * 100).toFixed(1)}% of requests`} />
+            <Metric label="Cache hit rate" value={`${((metrics.cache_hit_rate ?? 0) * 100).toFixed(0)}%`} detail="validated SQL reuse" />
+            <Metric label="LLM calls / request" value={metrics.avg_llm_calls ?? "—"} detail="local model round trips" />
+            <Metric label="Repair success" value={metrics.repair_success_rate == null ? "—" : `${(metrics.repair_success_rate * 100).toFixed(0)}%`} detail="after a rejected query" />
+          </section>}
+          {metrics && <p className="text-xs text-slate-400">Blocked by rule: {Object.entries(metrics.blocked_by_code ?? {}).map(([code, count]) => `${code}: ${count}`).join(" · ") || "none"}</p>}
+          {metrics && <p className="text-xs text-slate-400">Step latency p50/p95: {Object.entries(metrics.node_latency_ms ?? {}).map(([node, v]) => `${node} ${formatMs(v.p50)}/${formatMs(v.p95)}`).join(" · ") || "no data"}</p>}
           {metrics && <p className="text-xs text-slate-400">Workflow outcomes: {Object.entries(metrics.classification_counts).map(([name, count]) => `${name}: ${count}`).join(" · ") || "no requests yet"}</p>}
           <div className="grid flex-1 gap-4 overflow-auto lg:grid-cols-3">
           <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-3 lg:col-span-1">
