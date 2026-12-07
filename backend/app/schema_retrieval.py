@@ -12,7 +12,6 @@ from typing import Dict, List, Set, Tuple
 from .metrics import find_metrics
 from .schema_introspection import SchemaSnapshot, TableInfo, find_join_path
 from .schema_catalog import metadata_for
-from .example_bank import examples_context
 
 _TOKEN = re.compile(r"[a-z0-9]+")
 
@@ -25,21 +24,13 @@ def score_tables(question: str, snapshot: SchemaSnapshot) -> List[Tuple[str, flo
     qtok = _tokens(question)
     metrics = find_metrics(question)
     metric_tables = {t for m in metrics for t in m.tables}
-    try:
-        from .tables import t as _t
-        _ord, _items, _cust, _prod, _rev, _pay, _cats = (
-            _t("orders"), _t("order_items"), _t("customers"), _t("products"),
-            _t("product_reviews"), _t("payments"), _t("categories"),
-        )
-    except Exception:
-        _ord, _items, _cust, _prod, _rev, _pay, _cats = (
-            "dg_orders", "dg_order_items", "dg_customers", "dg_products",
-            "dg_product_reviews", "dg_payments", "dg_categories",
-        )
+    from .semantic_layer import get_layer
+    layer = get_layer()
+    ql = question.lower()
     scored: List[Tuple[str, float]] = []
     for tname, t in snapshot.tables.items():
         # Strip dg_ prefix for keyword matching so "orders" still matches "dg_orders".
-        logical = tname[3:] if tname.startswith("dg_") else tname
+        logical = layer.logical(tname)
         parts = _tokens(logical.replace("_", " ")) | _tokens(tname.replace("_", " "))
         overlap = len(qtok & parts) * 3.0
         col_overlap = 0.0
@@ -48,13 +39,10 @@ def score_tables(question: str, snapshot: SchemaSnapshot) -> List[Tuple[str, flo
             if qtok & ctok:
                 col_overlap += 1.0
         bonus = 2.0 if tname in metric_tables else 0.0
-        # generic domain boosts (physical dg_ names)
-        generic = {"order": [_ord, _items], "revenue": [_ord, _items], "sales": [_ord, _items, _prod, _cats],
-                   "customer": [_cust, _ord], "product": [_prod, _items],
-                   "review": [_rev], "payment": [_pay], "categor": [_cats, _prod]}
-        for key, tbls in generic.items():
-            if key in question.lower() and tname in tbls:
-                bonus += 1.5
+        # Business synonyms from the semantic layer ("sales" -> orders, order_items).
+        spec = layer.table(tname)
+        if spec is not None:
+            bonus += 1.5 * sum(1 for syn in spec.synonyms if syn and re.search(rf"\b{re.escape(syn.lower())}", ql))
         scored.append((tname, overlap + min(col_overlap, 8.0) + bonus))
     scored.sort(key=lambda x: x[1], reverse=True)
     return scored
@@ -136,3 +124,33 @@ def render_schema_context(retrieved: Dict, metrics_text: str = "") -> str:
     # The question is injected by the caller below only through selected
     # examples; this avoids carrying the entire example bank in every prompt.
     return "\n".join(lines)
+
+
+def fit_schema_context(retrieved: Dict, metrics_text: str, question: str,
+                       keep_columns: Set[Tuple[str, str]], max_chars: int) -> str:
+    """Render schema context within a character budget.
+
+    First pass: full render. If over budget, keep only key columns (PK/FK),
+    columns named by the question, and columns bound by the query spec.
+    Last resort: truncate, keeping join edges and metric definitions intact.
+    """
+    full = render_schema_context(retrieved, metrics_text)
+    if max_chars <= 0 or len(full) <= max_chars:
+        return full
+    qtok = _tokens(question)
+    compact_tables: Dict[str, TableInfo] = {}
+    for name in retrieved["selected"]:
+        t = retrieved["tables"][name]
+        keep = [c for c in t.columns
+                if c.is_pk or c.is_fk or (name, c.name) in keep_columns
+                or (qtok & _tokens(c.name.replace("_", " ")))]
+        compact_tables[name] = TableInfo(name=t.name, columns=keep or t.columns[:5], primary_keys=t.primary_keys,
+                                         foreign_keys=t.foreign_keys, row_count=t.row_count)
+    compact = render_schema_context({**retrieved, "tables": compact_tables}, metrics_text)
+    if len(compact) <= max_chars:
+        return compact
+    tail_start = compact.find("JOINS AVAILABLE:")
+    tail = compact[tail_start:] if tail_start >= 0 else ""
+    head = compact[:tail_start] if tail_start >= 0 else compact
+    room = max(0, max_chars - len(tail) - 40)
+    return head[:room].rsplit("\n", 1)[0] + "\n  ... (schema truncated to fit context budget)\n" + tail

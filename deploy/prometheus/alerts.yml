@@ -1,0 +1,88 @@
+# Prometheus alerting rules for Data Genie (load with rule_files: [alerts.yml]).
+# Metric names come from backend/app/telemetry.py; scrape GET /metrics on the API
+# service once (with REDIS_URL the counters are cluster-wide).
+#
+# SLOs (PRODUCTION_READINESS.md, Phase 3.2; starting targets, confirm with owners):
+#   availability   99.5% of /api/chat* requests are not 5xx (503 shedding counts against it)
+#   latency        p95 < 15 s for answered questions
+#   quality        thumbs-down rate < 10%
+# Runbook for every alert: docs/RUNBOOKS.md (the `runbook` annotation names the section).
+groups:
+  - name: data-genie-slo
+    rules:
+      - record: datagenie:chat_requests:rate5m
+        expr: sum(rate(datagenie_http_requests_total{path=~"/api/chat.*|/api/clarify"}[5m]))
+      - record: datagenie:chat_errors:rate5m
+        expr: sum(rate(datagenie_http_requests_total{path=~"/api/chat.*|/api/clarify",status=~"5.."}[5m]))
+      - record: datagenie:question_p95_seconds:5m
+        expr: histogram_quantile(0.95, sum by (le) (rate(datagenie_question_seconds_bucket{classification="in_scope"}[5m])))
+
+      - alert: DataGenieAvailabilityBurn
+        # Burning the 0.5% monthly error budget ~14x too fast (1h window).
+        expr: (datagenie:chat_errors:rate5m / clamp_min(datagenie:chat_requests:rate5m, 1e-9)) > 0.07
+        for: 10m
+        labels: {severity: page}
+        annotations:
+          summary: "Data Genie: {{ $value | humanizePercentage }} of chat requests fail (5xx)"
+          runbook: "docs/RUNBOOKS.md#model-down / #db-slow"
+
+      - alert: DataGenieLatencySLO
+        expr: datagenie:question_p95_seconds:5m > 15
+        for: 15m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Data Genie p95 answer latency {{ $value | humanizeDuration }} (SLO 15s)"
+          runbook: "docs/RUNBOOKS.md#slow-answers"
+
+      - alert: DataGenieModelTimeouts
+        expr: sum(rate(datagenie_guardrail_total{code=~"llm_timeout|llm_unavailable|deadline_exceeded"}[10m]))
+              / clamp_min(sum(rate(datagenie_questions_total[10m])), 1e-9) > 0.05
+        for: 10m
+        labels: {severity: page}
+        annotations:
+          summary: "Model timeouts/unavailable on {{ $value | humanizePercentage }} of questions"
+          runbook: "docs/RUNBOOKS.md#model-down"
+
+      - alert: DataGenieLoadShedding
+        expr: sum(rate(datagenie_shed_requests_total[5m])) > 0.1
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Requests are being shed (503): capacity reached"
+          runbook: "docs/RUNBOOKS.md#capacity"
+
+      - alert: DataGenieGuardrailSpike
+        # Blocks well above the weekly baseline: an attack, a broken prompt or a
+        # semantic-layer change that hides columns people need.
+        expr: sum(rate(datagenie_guardrail_total{code=~"sensitive_column|sensitive_output|prompt_injection|write_not_allowed|schema_not_allowed|unknown_table"}[30m]))
+              > 3 * sum(rate(datagenie_guardrail_total{code=~"sensitive_column|sensitive_output|prompt_injection|write_not_allowed|schema_not_allowed|unknown_table"}[7d] offset 1d))
+        for: 30m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Guardrail block rate is 3x its 7-day baseline"
+          runbook: "docs/RUNBOOKS.md#data-exposure"
+
+      - alert: DataGenieThumbsDown
+        expr: sum(increase(datagenie_feedback_total{rating="down"}[1d]))
+              / clamp_min(sum(increase(datagenie_feedback_total[1d])), 1) > 0.10
+        for: 1h
+        labels: {severity: ticket}
+        annotations:
+          summary: "Thumbs-down rate {{ $value | humanizePercentage }} over the last day (target < 10%)"
+          runbook: "docs/RUNBOOKS.md#bad-answers"
+
+      - alert: DataGenieKillSwitchOn
+        expr: max(datagenie_kill_switch_enabled) == 0
+        for: 30m
+        labels: {severity: ticket}
+        annotations:
+          summary: "SQL generation has been switched off for 30 minutes"
+          runbook: "docs/RUNBOOKS.md#kill-switch"
+
+      - alert: DataGenieDown
+        expr: up{job="data-genie"} == 0
+        for: 2m
+        labels: {severity: page}
+        annotations:
+          summary: "Data Genie API is not being scraped"
+          runbook: "docs/RUNBOOKS.md#api-down"

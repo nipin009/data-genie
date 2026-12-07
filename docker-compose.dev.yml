@@ -1,0 +1,9 @@
+# Local development overlay: publishes Postgres and the API on localhost only.
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+services:
+  db:
+    ports:
+      - "127.0.0.1:5433:5432"
+  backend:
+    ports:
+      - "127.0.0.1:8001:8001"

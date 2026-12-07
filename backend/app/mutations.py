@@ -6,7 +6,6 @@ an admin submits the proposal id with the exact confirmation value ``APPLY``.
 """
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import json
 import re
 import uuid
 from typing import Dict, Optional, Set
@@ -17,7 +16,7 @@ import sqlglot.expressions as exp
 from sqlalchemy import inspect, text
 
 from .config import get_settings
-from .db import get_engine
+from .db import get_mutation_engine
 from .llm import generate_structured, has_llm_runtime
 
 
@@ -45,7 +44,8 @@ _pending: Dict[str, MutationProposal] = {}
 
 def _allowed_tables() -> Set[str]:
     prefix = get_settings().TABLE_PREFIX
-    return {name.lower() for name in inspect(get_engine()).get_table_names() if name.startswith(prefix)}
+    return {name.lower() for name in inspect(get_mutation_engine()).get_table_names()
+            if name.startswith(prefix) and not name.lower().startswith("datagenie_")}
 
 
 def validate_mutation(sql: str, known_tables: Optional[Set[str]] = None) -> str:
@@ -57,7 +57,9 @@ def validate_mutation(sql: str, known_tables: Optional[Set[str]] = None) -> str:
         parsed = sqlglot.parse_one(raw, read="postgres")
     except Exception as exc:
         raise ValueError(f"SQL parse error: {exc}") from exc
-    allowed = (exp.Insert, exp.Update, exp.Delete, exp.Create, exp.Drop, exp.Alter)
+    # SQLGlot renamed AlterTable to Alter in later releases; accept either.
+    alter = tuple(getattr(exp, name) for name in ("Alter", "AlterTable") if hasattr(exp, name))
+    allowed = (exp.Insert, exp.Update, exp.Delete, exp.Create, exp.Drop) + alter
     if not isinstance(parsed, allowed):
         raise ValueError("Only INSERT, UPDATE, DELETE, CREATE TABLE, ALTER TABLE, or DROP TABLE is allowed here.")
     # Block nested commands and server-side escape hatches.
@@ -65,7 +67,7 @@ def validate_mutation(sql: str, known_tables: Optional[Set[str]] = None) -> str:
         raise ValueError("Administrative commands and unsafe functions are not allowed.")
     tables = {table.name.lower() for table in parsed.find_all(exp.Table) if table.name}
     prefix = get_settings().TABLE_PREFIX.lower()
-    if not tables or any(not table.startswith(prefix) for table in tables):
+    if not tables or any(not table.startswith(prefix) or table.startswith("datagenie_") for table in tables):
         raise ValueError(f"Mutations may target only {prefix}* business tables.")
     known = known_tables if known_tables is not None else _allowed_tables()
     # New dg_* table is allowed only as the target of CREATE; all other table
@@ -119,7 +121,7 @@ def apply_mutation(proposal_id: str, confirmation: str) -> MutationProposal:
     # Validate again immediately before executing to defend against any future
     # in-memory proposal corruption.
     proposal.sql = validate_mutation(proposal.sql)
-    with get_engine().begin() as conn:
+    with get_mutation_engine().begin() as conn:
         result = conn.execute(text(proposal.sql))
         proposal.rows_affected = result.rowcount if result.rowcount is not None and result.rowcount >= 0 else None
     proposal.status = "applied"

@@ -1,0 +1,46 @@
+# OIDC sign-in overlay. oauth2-proxy signs users in with the company identity
+# provider (Okta, Entra ID, Google Workspace, Keycloak...) and passes their token
+# to the web app, which forwards it to the API; the API validates it (app/auth.py).
+#   docker compose -f docker-compose.yml -f docker-compose.sso.yml up -d
+# Required: OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OAUTH2_COOKIE_SECRET
+# (openssl rand -base64 32 | head -c 32), PUBLIC_URL (e.g. https://datagenie.example.com).
+services:
+  sso:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.7.1
+    ports:
+      - "4180:4180"
+    environment:
+      OAUTH2_PROXY_PROVIDER: oidc
+      OAUTH2_PROXY_OIDC_ISSUER_URL: ${OIDC_ISSUER:?set OIDC_ISSUER}
+      OAUTH2_PROXY_CLIENT_ID: ${OIDC_CLIENT_ID:?set OIDC_CLIENT_ID}
+      OAUTH2_PROXY_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?set OIDC_CLIENT_SECRET}
+      OAUTH2_PROXY_COOKIE_SECRET: ${OAUTH2_COOKIE_SECRET:?set OAUTH2_COOKIE_SECRET}
+      OAUTH2_PROXY_COOKIE_SECURE: "true"
+      OAUTH2_PROXY_REDIRECT_URL: ${PUBLIC_URL:?set PUBLIC_URL}/oauth2/callback
+      OAUTH2_PROXY_UPSTREAMS: http://frontend:3000/
+      OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
+      OAUTH2_PROXY_EMAIL_DOMAINS: ${OIDC_EMAIL_DOMAINS:-*}
+      OAUTH2_PROXY_SCOPE: openid email profile groups
+      # Pass the ID token upstream as "Authorization: Bearer ..."; refresh before expiry.
+      OAUTH2_PROXY_PASS_AUTHORIZATION_HEADER: "true"
+      OAUTH2_PROXY_SET_AUTHORIZATION_HEADER: "true"
+      OAUTH2_PROXY_COOKIE_REFRESH: 50m
+      OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+    depends_on:
+      - frontend
+
+  frontend:
+    # Only reachable through the sign-in proxy.
+    ports: !reset []
+    environment:
+      DATA_GENIE_AUTH_MODE: oidc
+
+  backend:
+    environment:
+      APP_ENV: production
+      OIDC_ISSUER: ${OIDC_ISSUER:?set OIDC_ISSUER}
+      OIDC_AUDIENCE: ${OIDC_CLIENT_ID:?set OIDC_CLIENT_ID}
+      OIDC_ROLES_CLAIM: ${OIDC_ROLES_CLAIM:-groups}
+      OIDC_ADMIN_GROUPS: ${OIDC_ADMIN_GROUPS:-}
+      OIDC_ANALYST_GROUPS: ${OIDC_ANALYST_GROUPS:-}
+      FRONTEND_ORIGIN: ${PUBLIC_URL:?set PUBLIC_URL}

@@ -1,18 +1,16 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import type { ChatMessage, ChatResponsePayload, HistoryMessagePayload } from "../lib/types";
-import { getHistory, postChat, postClarify, postFeedback, streamChat } from "../lib/api";
+import type { ChatMessage, ChatResponsePayload, DomainPayload, HistoryMessagePayload, ModelOption, ModelProvider } from "../lib/types";
+import { getDomain, getHistory, getModels, postChat, postClarify, postFeedback, streamChat } from "../lib/api";
 import ChatMessageView from "../components/ChatMessage";
 import DashboardPanel from "../components/DashboardPanel";
+import SchemaExplorer from "../components/SchemaExplorer";
 
-const SUGGESTIONS = [
-  "Total revenue by product category",
-  "Monthly revenue trend for the last 12 months",
-  "Top 5 customers by lifetime spend",
-  "Show all failed payments",
-  "Average product rating by category",
-];
+// Example questions come from the semantic layer (GET /api/domain), so they
+// always fit the connected dataset; these are used only if that call fails.
+const FALLBACK_SUGGESTIONS = ["What tables are available?", "What can you tell me about this data?"];
 const CONVERSATION_STORAGE_KEY = "data_genie_conversation_id";
+const MODEL_STORAGE_KEY = "data_genie_model";
 
 function toMsg(r: ChatResponsePayload): ChatMessage {
   return {
@@ -20,8 +18,8 @@ function toMsg(r: ChatResponsePayload): ChatMessage {
     classification: r.classification, sql: r.sql, columns: r.columns, rows: r.rows,
     rowCount: r.row_count, truncated: r.truncated, chart: r.chart,
     clarificationQuestions: r.clarification_questions, selectedTables: r.selected_tables,
-    validationError: r.validation_error, view: "chart",
-    feedbackMessageId: r.assistant_message_id,
+    validationError: r.validation_error ?? (r.error_code ? `Guardrail: ${r.error_code}` : null), view: "chart",
+    feedbackMessageId: r.assistant_message_id, model: r.model,
   };
 }
 
@@ -33,7 +31,7 @@ function historyToMsg(message: HistoryMessagePayload, index: number): ChatMessag
     classification: metadata.classification, sql: metadata.sql, columns: metadata.columns,
     rows: metadata.rows, rowCount: metadata.row_count, truncated: metadata.truncated,
     chart: metadata.chart, clarificationQuestions: metadata.clarification_questions,
-    selectedTables: metadata.selected_tables, validationError: metadata.validation_error, view: "chart",
+    selectedTables: metadata.selected_tables, validationError: metadata.validation_error ?? (metadata.error_code ? `Guardrail: ${metadata.error_code}` : null), view: "chart",
     feedbackMessageId: message.message_id,
   };
 }
@@ -47,8 +45,29 @@ export default function ChatPage() {
   const [error, setError] = useState<string | null>(null);
   const [useStream, setUseStream] = useState(true);
   const [dashboardOpen, setDashboardOpen] = useState(false);
+  const [tablesOpen, setTablesOpen] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
   const [clarification, setClarification] = useState<string[]>([]);
   const bottom = useRef<HTMLDivElement>(null);
+  const [models, setModels] = useState<ModelOption[]>([]);
+  const [switchable, setSwitchable] = useState(false);
+  const [model, setModel] = useState<ModelProvider | undefined>(undefined);
+  const [domain, setDomain] = useState<DomainPayload | null>(null);
+
+  useEffect(() => { getDomain().then(setDomain).catch(() => setDomain(null)); }, []);
+
+  useEffect(() => {
+    getModels().then((r) => {
+      setModels(r.models); setSwitchable(r.switchable);
+      const saved = localStorage.getItem(MODEL_STORAGE_KEY) as ModelProvider | null;
+      const usable = (id?: string | null) => r.models.find((m) => m.id === id && m.available)?.id;
+      setModel(usable(saved) ?? usable(r.default) ?? r.models.find((m) => m.available)?.id);
+    }).catch(() => setModels([]));
+  }, []);
+
+  function chooseModel(id: ModelProvider) {
+    setModel(id); localStorage.setItem(MODEL_STORAGE_KEY, id);
+  }
 
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, stage]);
 
@@ -83,7 +102,7 @@ export default function ChatPage() {
     setInput("");
     try {
       if (clarification.length > 0) {
-        const r = await postClarify(convId || "", content);
+        const r = await postClarify(convId || "", content, model);
         setMessages((m) => [...m, toMsg(r)]);
         setClarification(r.classification === "ambiguous" ? r.clarification_questions : []);
         setLoading(false); setStage(null);
@@ -96,10 +115,11 @@ export default function ChatPage() {
             setClarification(payload.classification === "ambiguous" ? payload.clarification_questions : []);
             setLoading(false); setStage(null);
           },
-          (msg) => { setError(msg); setLoading(false); setStage(null); });
+          (msg) => { setError(msg); setLoading(false); setStage(null); },
+          model);
         // conv id unknown until final; store optimistic — server creates if absent
       } else {
-        const r = await postChat(content, convId);
+        const r = await postChat(content, convId, model);
         setConvId(r.conversation_id); localStorage.setItem(CONVERSATION_STORAGE_KEY, r.conversation_id);
         setMessages((m) => [...m, toMsg(r)]);
         setClarification(r.classification === "ambiguous" ? r.clarification_questions : []);
@@ -129,9 +149,22 @@ export default function ChatPage() {
           <h1 className="text-lg font-bold leading-tight">Data Genie — Text-to-SQL</h1>
           <p className="text-xs text-slate-400">Your data assistant</p>
         </div>
+        {switchable && models.length > 0 && (
+          <select aria-label="Model" value={model ?? ""} disabled={loading}
+            onChange={(e) => chooseModel(e.target.value as ModelProvider)}
+            title={models.find((m) => m.id === model)?.label ?? "Choose a model"}
+            className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-60">
+            {models.map((m) => (
+              <option key={m.id} value={m.id} disabled={!m.available} title={m.reason || m.model}>
+                {m.label}{m.available ? "" : " (unavailable)"}
+              </option>
+            ))}
+          </select>
+        )}
         <label className="flex items-center gap-1 text-xs text-slate-400">
           <input type="checkbox" checked={useStream} onChange={(e) => setUseStream(e.target.checked)} /> stream
         </label>
+        <button onClick={() => setTablesOpen((v) => !v)} className={`rounded-lg border px-2 py-1 text-xs hover:bg-slate-800 ${tablesOpen ? "border-sky-400 text-sky-200" : "border-slate-700 text-slate-300"}`}>Tables</button>
         <button onClick={() => setDashboardOpen(true)} className="rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800">Dashboard</button>
         <button onClick={() => { setMessages([]); setConvId(undefined); localStorage.removeItem(CONVERSATION_STORAGE_KEY); setError(null); }}
           className="rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800">New chat</button>
@@ -140,11 +173,15 @@ export default function ChatPage() {
       {messages.length === 0 && (
         <div className="my-auto pb-16">
           <h2 className="text-center text-2xl font-semibold">What would you like to know?</h2>
-          <p className="mt-2 text-center text-sm text-slate-400">Ask a question about your connected business data.</p>
-          <div className="mt-2 flex flex-wrap gap-2">
-            {SUGGESTIONS.map((s) => (
+          <p className="mt-2 text-center text-sm text-slate-400">
+            {domain ? `Ask about ${domain.subject}: ${domain.tables} tables.` : "Ask a question about your connected business data."}
+          </p>
+          {domain?.summary && <p className="mt-1 text-center text-xs text-slate-500">{domain.summary}</p>}
+          <div className="mt-3 flex flex-wrap justify-center gap-2">
+            {(domain?.example_questions?.length ? domain.example_questions : FALLBACK_SUGGESTIONS).map((s) => (
               <button key={s} onClick={() => send(s)} className="rounded-full border border-sky-500/40 px-3 py-1 text-xs text-sky-200 hover:bg-sky-500/20">{s}</button>
             ))}
+            <button onClick={() => setTablesOpen(true)} className="rounded-full border border-slate-600 px-3 py-1 text-xs text-slate-300 hover:bg-slate-800">Browse available tables →</button>
           </div>
         </div>
       )}
@@ -173,9 +210,9 @@ export default function ChatPage() {
         </div>
       )}
       <div className="mb-3 flex gap-2 rounded-2xl border border-slate-700 bg-slate-900 p-2 focus-within:border-sky-400">
-        <input value={input} onChange={(e) => setInput(e.target.value)}
+        <input ref={inputRef} value={input} onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && send()}
-          placeholder={clarification.length ? "Answer the clarification above…" : "Ask anything about your data…"}
+          placeholder={clarification.length ? "Answer the clarification above…" : "Ask a question about your data (English only)…"}
           className="flex-1 bg-transparent px-3 py-2 text-sm outline-none" />
         <button onClick={() => send()} disabled={loading || !input.trim()}
           className="rounded-xl bg-sky-500 px-5 py-2.5 text-sm font-semibold text-slate-950 disabled:opacity-50">
@@ -183,6 +220,22 @@ export default function ChatPage() {
         </button>
       </div>
       <p className="mb-2 text-center text-[11px] text-slate-500">Answers are generated from your connected data.</p>
+      {tablesOpen && (
+        <aside className="fixed inset-y-0 right-0 z-40 flex w-full max-w-md flex-col border-l border-slate-800 bg-slate-950/95 p-4 shadow-2xl backdrop-blur">
+          <div className="flex items-center">
+            <h2 className="mr-auto text-sm font-semibold">Available tables</h2>
+            <button onClick={() => setTablesOpen(false)} className="rounded-md border border-slate-700 px-2 py-0.5 text-xs text-slate-300 hover:bg-slate-800">Close</button>
+          </div>
+          <p className="mt-1 text-xs text-slate-400">Expand a table to see its columns, then ask a question about it.</p>
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <SchemaExplorer onPick={(table) => {
+              setInput(`Using ${table.replace(/^dg_/, "").replaceAll("_", " ")}, `);
+              setTablesOpen(false);
+              setTimeout(() => inputRef.current?.focus(), 0);
+            }} />
+          </div>
+        </aside>
+      )}
       {dashboardOpen && <DashboardPanel onClose={() => setDashboardOpen(false)} onOpenSession={loadConversation} />}
     </main>
   );

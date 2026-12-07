@@ -1,0 +1,23 @@
+# Local development, tests, CI and the seed utility:
+#   pip install -r requirements-dev.txt
+# Runtime packages without the source-built psycopg2 (the wheel is fine locally).
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+sqlalchemy==2.0.36
+psycopg2-binary==2.9.10
+sqlglot==25.6.0
+langgraph==0.2.60
+langchain-core==0.3.28
+pydantic==2.12.5
+pydantic-settings==2.7.0
+python-dotenv==1.0.1
+sse-starlette==2.2.1
+pyyaml==6.0.2
+httpx==0.28.1
+PyJWT[crypto]==2.10.1
+redis==5.2.1
+# tools
+duckdb==1.1.3  # generates TPC-DS data (scripts/load_tpcds.py)
+pytest==8.3.4
+faker==30.7.0
+ruff==0.8.4

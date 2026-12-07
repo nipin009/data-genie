@@ -1,0 +1,927 @@
+# Semantic layer for the TPC-DS retail warehouse (scripts/load_tpcds.py).
+#
+# TPC-DS (tpc.org) models a US retailer selling through three channels --
+# stores, a printed catalog and web sites -- as a snowflake schema: 7 fact tables
+# (sales, returns and weekly inventory per channel) around 17 dimensions.
+# Scale factor 1: 24 tables, 425 columns, ~19.5 million rows.
+#
+# column_policy: catalog -> only the columns listed below are visible to the
+# agent (299 of 425). Hidden by design: generator filler text, placeholder
+# business ids (AAAAAAAABAAAAAAA), street addresses and zip codes, customer
+# e-mail and birth dates, employee names, and calendar bookkeeping columns.
+# Use with: DATABASE_URL=.../tpcds  TABLE_PREFIX=  SEMANTIC_LAYER_PATH=backend/semantic/tpcds.yaml
+version: 2026-12-06.6
+domain:
+  name: Data Genie
+  subject: retail sales data (stores, catalog and web)
+  summary: 'TPC-DS retail warehouse, 1998-2002: store, catalog and web sales and returns, weekly inventory, customers and demographics,
+    items, promotions, stores, warehouses, web sites and call centers'
+  example_questions:
+  - Store sales revenue by year
+  - Top 10 item categories by web sales in 2001
+  - Which states have the most customers?
+  - Return rate by store in 2002
+  - Compare store, catalog and web revenue by year
+time:
+  timezone: UTC
+  as_of: '2003-01-02'
+column_policy: catalog
+legacy_rules: false
+guidance:
+- 'Facts store dates as surrogate keys (*_date_sk): join date_dim ON d_date_sk = <fact>_sold_date_sk (returns: *_returned_date_sk) and
+  filter with d_year, d_moy (1-12), d_qoy (1-4) or d_date.'
+- Sales data covers 1998-01-01 to 2003-01-02. Full years are 1998 to 2002.
+- date_dim spans 1900-2100. Start FROM the fact table and inner-join date_dim; never start from date_dim or LEFT JOIN facts onto it (that returns empty years).
+- Revenue or sales = SUM of ext_sales_price; profit = SUM of net_profit; units = SUM of quantity; amount paid = SUM of net_paid.
+- Units returned = SUM of sr_return_quantity / cr_return_quantity / wr_return_quantity (not a count of return rows); number of returns = COUNT(*).
+- 'Channels: store_sales (ss_), catalog_sales (cs_), web_sales (ws_). When a question says sales or revenue without naming a channel,
+  include all three: compute each channel in its own subquery and combine them with UNION ALL.'
+- 'Fact rows are line items (one row per item sold), not transactions. "Per transaction", "per order" or "average basket" means SUM(amount)
+  / COUNT(DISTINCT ss_ticket_number) (catalog/web: cs_order_number / ws_order_number), never AVG over the rows.'
+- 'When ranking or listing individual customers, stores, items or warehouses, GROUP BY the entity key (c_customer_sk, s_store_sk ...)
+  and add the name columns for display; names alone merge different people or versions.'
+- 'A rate between two facts (return rate, returned share): join the returns directly to the sale rows on the two keys below in the
+  FROM clause (no correlated subqueries), or aggregate each fact separately per group and divide.'
+- Number of store transactions = COUNT(DISTINCT ss_ticket_number); number of catalog or web orders = COUNT(DISTINCT cs_order_number
+  / ws_order_number).
+- 'Returns join to their sale on both keys: store_returns ON sr_item_sk = ss_item_sk AND sr_ticket_number = ss_ticket_number (catalog:
+  cr_item_sk/cr_order_number, web: wr_item_sk/wr_order_number). Return rate = returned quantity / sold quantity.'
+- 'Products: group by item.i_category, i_class, i_brand or i_product_name; several i_item_sk versions share one i_item_id, so never
+  count i_item_sk as products.'
+- 'Customer location: customer_address.ca_state via customer.c_current_addr_sk (where they live now) or via the sale''s *_addr_sk (address
+  at purchase).'
+- 'Demographics at purchase: <fact>_cdemo_sk -> customer_demographics; household income: <fact>_hdemo_sk -> household_demographics ->
+  income_band.'
+- 'inventory is a weekly snapshot: for stock levels use one week (latest is 2002-12-26) or AVG over weeks, never SUM over weeks.'
+- Some fact rows have NULL keys (about 4%); inner joins on them drop those rows, which is the expected behaviour.
+- Some dimension attributes are NULL (unknown category, class, county ...). For top/bottom-N rankings exclude NULL group keys (WHERE <key> IS NOT NULL); plain breakdowns keep the NULL group.
+
+# Enforced rules (verified on every generated query; a violation goes back to the model for repair).
+checks:
+- name: no_unrequested_date_filter
+  when: '^(?!.*(\b(19|20)\d{2}\b|\b(years?|yearly|annual\w*|months?|monthly|quarters?|quarterly|q[1-4]|weeks?|weekly|weekends?|weekdays?|days?|daily|today|yesterday|tonight|hours?|hourly|morning|afternoon|evening|night|last|this|previous|prior|recent\w*|since|ago|until|before|after|between|during|latest|current|now|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|seasons?|holidays?|christmas|calendar|dates?|period|time)\b))'
+  forbid: '\bWHERE\b[^;]*\bd_(year|moy|qoy|dom|dow|date|week_seq|month_seq|quarter_seq)\b\s*(=|<|>|IN\b|BETWEEN\b)'
+  message: 'The question names no time period, so use all the data: remove the date filter (d_year, d_date ...). Only filter dates
+    when the question asks for a period.'
+- name: units_are_summed_quantities
+  when: '\bunits?\b(?!\s+price)'
+  require: 'SUM\s*\(\s*[\w.]*quantity'
+  message: 'Units means SUM of the quantity column (ss_quantity, cs_quantity, ws_quantity, *_return_quantity, inv_quantity_on_hand),
+    not a COUNT of rows or orders.'
+- name: per_transaction_uses_distinct_tickets
+  when: '\bper\s+(transaction|order|ticket|basket|purchase|receipt)\b|\baverage\s+(transaction|order|basket|ticket)\b'
+  require: 'COUNT\s*\(\s*DISTINCT\s+[\w.]*(ticket|order)_number|GROUP\s+BY\s+[^;]*(ticket|order)_number'
+  message: 'Fact rows are line items: a per-transaction or per-order average is SUM(amount) / COUNT(DISTINCT ss_ticket_number) (catalog/web:
+    cs_order_number / ws_order_number), or an AVG over a subquery grouped by that number.'
+- name: rank_customers_by_key
+  when: '\b(top|bottom|best|worst|biggest|largest)\s+(\d+\s+)?customers\b|\bwhich\s+(\d+\s+)?customers\b|\bwho\s+(were|are|was|is)\s+(the\s+|our\s+)?(top|best|biggest|largest|most)'
+  require: 'customer_sk'
+  forbid: 'GROUP\s+BY\s+(?:(?!customer_sk)[^;])*c_(first|last)_name(?:(?!customer_sk)[^;])*(ORDER|LIMIT|$)'
+  message: 'Individual customers must be grouped by their key (c_customer_sk, or the fact''s *_customer_sk), with names only for display.'
+
+tables:
+  call_center:
+    description: 'Dimension: call centers that take catalog orders.'
+    synonyms:
+    - call center
+    - call centre
+    - contact center
+    columns:
+      cc_call_center_sk: call center key
+      cc_open_date_sk: opened (join date_dim)
+      cc_name: call center name
+      cc_class: size class
+      cc_employees: employees
+      cc_sq_ft: size (sq ft)
+      cc_city: city
+      cc_county: county
+      cc_state: state
+      cc_country: country
+    enums:
+      cc_name:
+      - Mid Atlantic
+      - North Midwest
+      - NY Metro
+      cc_class:
+      - large
+      - medium
+  catalog_page:
+    description: 'Dimension: pages of the printed catalogs (catalog number, page number, type).'
+    synonyms:
+    - catalog page
+    - catalog
+    - catalogue
+    columns:
+      cp_catalog_page_sk: catalog page key
+      cp_start_date_sk: catalog valid from (join date_dim)
+      cp_end_date_sk: catalog valid to (join date_dim)
+      cp_catalog_number: catalog number
+      cp_catalog_page_number: page number
+      cp_type: catalog frequency
+    enums:
+      cp_type:
+      - bi-annual
+      - monthly
+      - quarterly
+  catalog_returns:
+    description: 'Fact: one row per catalog order line returned; links to the sale by item and order number.'
+    synonyms:
+    - catalog returns
+    - returns
+    - refunds
+    columns:
+      cr_returned_date_sk: date returned (join date_dim.d_date_sk)
+      cr_returned_time_sk: time returned (join time_dim)
+      cr_item_sk: item (join item.i_item_sk)
+      cr_refunded_customer_sk: customer refunded (join customer)
+      cr_refunded_cdemo_sk: refunded customer's demographics
+      cr_refunded_hdemo_sk: refunded customer's household
+      cr_refunded_addr_sk: refunded customer's address
+      cr_returning_customer_sk: customer who returned it (join customer)
+      cr_returning_cdemo_sk: returning customer's demographics
+      cr_returning_hdemo_sk: returning customer's household
+      cr_returning_addr_sk: returning customer's address
+      cr_call_center_sk: call center (join call_center)
+      cr_catalog_page_sk: catalog page (join catalog_page)
+      cr_ship_mode_sk: shipping method (join ship_mode)
+      cr_warehouse_sk: warehouse (join warehouse)
+      cr_reason_sk: return reason (join reason.r_reason_sk)
+      cr_order_number: order number; COUNT(DISTINCT) = number of orders
+      cr_return_quantity: units returned
+      cr_return_amount: amount refunded for the returned units (use for returns value)
+      cr_return_tax: tax refunded
+      cr_return_amt_inc_tax: refund including tax
+      cr_fee: return handling fee
+      cr_return_ship_cost: shipping cost of the return
+      cr_refunded_cash: refunded in cash
+      cr_reversed_charge: charge reversed
+      cr_store_credit: refunded as store credit
+      cr_net_loss: loss on the return
+  catalog_sales:
+    description: 'Fact: one row per item line ordered from the printed catalog (phone/mail orders, 1.4M rows). An order is cs_order_number.'
+    synonyms:
+    - catalog sales
+    - catalog orders
+    - mail order
+    - phone orders
+    - sales
+    - revenue
+    - orders
+    columns:
+      cs_sold_date_sk: date of sale (join date_dim.d_date_sk)
+      cs_sold_time_sk: time of sale (join time_dim.t_time_sk)
+      cs_ship_date_sk: date shipped (join date_dim.d_date_sk)
+      cs_bill_customer_sk: billed (purchasing) customer (join customer)
+      cs_bill_cdemo_sk: billed customer's demographics (join customer_demographics)
+      cs_bill_hdemo_sk: billed customer's household (join household_demographics)
+      cs_bill_addr_sk: billing address (join customer_address)
+      cs_ship_customer_sk: customer shipped to (join customer)
+      cs_ship_cdemo_sk: ship-to customer's demographics
+      cs_ship_hdemo_sk: ship-to household
+      cs_ship_addr_sk: shipping address (join customer_address)
+      cs_call_center_sk: call center (join call_center)
+      cs_catalog_page_sk: catalog page (join catalog_page)
+      cs_ship_mode_sk: shipping method (join ship_mode)
+      cs_warehouse_sk: warehouse (join warehouse)
+      cs_item_sk: item (join item.i_item_sk)
+      cs_promo_sk: promotion applied (join promotion.p_promo_sk)
+      cs_order_number: order number; COUNT(DISTINCT) = number of orders
+      cs_quantity: units sold
+      cs_wholesale_cost: unit wholesale cost
+      cs_list_price: unit list price
+      cs_sales_price: unit price actually charged
+      cs_ext_discount_amt: line discount amount
+      cs_ext_sales_price: line revenue = quantity x sales_price (use for sales/revenue)
+      cs_ext_wholesale_cost: line wholesale cost
+      cs_ext_list_price: line value at list price
+      cs_ext_tax: line sales tax
+      cs_coupon_amt: coupon amount applied
+      cs_ext_ship_cost: line shipping cost charged
+      cs_net_paid: amount paid, after discounts and coupons, before tax
+      cs_net_paid_inc_tax: amount paid including tax
+      cs_net_paid_inc_ship: amount paid including shipping
+      cs_net_paid_inc_ship_tax: amount paid including shipping and tax
+      cs_net_profit: line profit = net paid minus wholesale cost (use for profit/margin)
+  customer:
+    description: 'Dimension: customers (100k). Current demographics and address via c_current_cdemo_sk / c_current_hdemo_sk / c_current_addr_sk.'
+    synonyms:
+    - customer
+    - customers
+    - buyer
+    - shopper
+    - client
+    - preferred customer
+    columns:
+      c_customer_sk: customer key
+      c_current_cdemo_sk: current demographics (join customer_demographics)
+      c_current_hdemo_sk: current household (join household_demographics)
+      c_current_addr_sk: current address (join customer_address)
+      c_first_shipto_date_sk: first ship-to date (join date_dim)
+      c_first_sales_date_sk: date of first purchase (join date_dim)
+      c_first_name: first name
+      c_last_name: last name
+      c_preferred_cust_flag: Y = preferred (loyalty) customer
+      c_birth_country: country of birth
+    enums:
+      c_preferred_cust_flag:
+      - N
+      - Y
+  customer_address:
+    description: 'Dimension: addresses of customers (city, county, state, country, location type).'
+    synonyms:
+    - address
+    - location
+    - state
+    - city
+    - county
+    - region
+    - geography
+    columns:
+      ca_address_sk: address key
+      ca_city: city
+      ca_county: county
+      ca_state: US state code (e.g. CA, TX)
+      ca_country: country
+      ca_location_type: condo, single family or apartment
+    enums:
+      ca_location_type:
+      - apartment
+      - condo
+      - single family
+  customer_demographics:
+    description: 'Dimension: demographic profiles (gender, marital status, education, credit rating, dependents).'
+    synonyms:
+    - demographics
+    - gender
+    - marital status
+    - education
+    - credit rating
+    - dependents
+    columns:
+      cd_demo_sk: demographics key
+      cd_gender: F = female, M = male
+      cd_marital_status: M married, S single, D divorced, W widowed, U unknown
+      cd_education_status: highest education
+      cd_purchase_estimate: estimated purchase amount
+      cd_credit_rating: credit rating
+      cd_dep_count: number of dependents
+      cd_dep_employed_count: employed dependents
+      cd_dep_college_count: dependents in college
+    enums:
+      cd_gender:
+      - F
+      - M
+      cd_marital_status:
+      - D
+      - M
+      - S
+      - U
+      - W
+      cd_education_status:
+      - 2 yr Degree
+      - 4 yr Degree
+      - Advanced Degree
+      - College
+      - Primary
+      - Secondary
+      - Unknown
+      cd_credit_rating:
+      - Good
+      - High Risk
+      - Low Risk
+      - Unknown
+  date_dim:
+    description: 'Dimension: calendar. Every *_date_sk in other tables joins to d_date_sk. Use d_year, d_moy (month 1-12), d_qoy (quarter
+      1-4), d_date.'
+    synonyms:
+    - date
+    - day
+    - month
+    - quarter
+    - year
+    - calendar
+    - week
+    - holiday
+    - weekend
+    columns:
+      d_date_sk: date key
+      d_date: calendar date
+      d_year: calendar year
+      d_dow: day of week 0=Sunday..6
+      d_moy: month of year 1-12
+      d_dom: day of month
+      d_qoy: quarter of year 1-4
+      d_day_name: weekday name
+      d_quarter_name: e.g. 2001Q3
+      d_holiday: Y = public holiday
+      d_weekend: Y = Saturday or Sunday
+      d_following_holiday: Y = day after a holiday
+    enums:
+      d_day_name:
+      - Friday
+      - Monday
+      - Saturday
+      - Sunday
+      - Thursday
+      - Tuesday
+      - Wednesday
+  household_demographics:
+    description: 'Dimension: household profiles (income band, buy potential, dependents, vehicles).'
+    synonyms:
+    - household
+    - buy potential
+    - vehicles
+    - household income
+    columns:
+      hd_demo_sk: household key
+      hd_income_band_sk: income band (join income_band)
+      hd_buy_potential: estimated spend range
+      hd_dep_count: dependents
+      hd_vehicle_count: vehicles owned
+    enums:
+      hd_buy_potential:
+      - '>10000'
+      - 0-500
+      - 1001-5000
+      - 5001-10000
+      - 501-1000
+      - Unknown
+  income_band:
+    description: 'Dimension: income ranges (lower and upper bound, yearly income in dollars).'
+    synonyms:
+    - income
+    - income band
+    - salary range
+    - earnings
+    columns:
+      ib_income_band_sk: income band key
+      ib_lower_bound: yearly income lower bound ($)
+      ib_upper_bound: yearly income upper bound ($)
+  inventory:
+    description: 'Fact: weekly stock snapshot, quantity on hand per item per warehouse (11.7M rows). Do not sum across weeks; pick one
+      week (d_date) or average.'
+    synonyms:
+    - inventory
+    - stock
+    - stock level
+    - on hand
+    - warehouse stock
+    columns:
+      inv_date_sk: snapshot week (join date_dim)
+      inv_item_sk: item (join item)
+      inv_warehouse_sk: warehouse (join warehouse)
+      inv_quantity_on_hand: units in stock that week
+  item:
+    description: 'Dimension: products (18k item versions of 9k products) with category, class, brand, size, color, price.'
+    synonyms:
+    - item
+    - items
+    - product
+    - products
+    - sku
+    - category
+    - brand
+    - class
+    - merchandise
+    columns:
+      i_item_sk: item key (one per item version)
+      i_item_id: product code; several item_sk versions share one i_item_id
+      i_current_price: current list price
+      i_wholesale_cost: wholesale cost
+      i_brand: brand name
+      i_class: product class within category
+      i_category: product category
+      i_manufact: manufacturer
+      i_size: size
+      i_color: color
+      i_units: unit of measure
+      i_product_name: product name
+    enums:
+      i_category:
+      - Books
+      - Children
+      - Electronics
+      - Home
+      - Jewelry
+      - Men
+      - Music
+      - Shoes
+      - Sports
+      - Women
+      i_size:
+      - economy
+      - extra large
+      - large
+      - medium
+      - N/A
+      - petite
+      - small
+  promotion:
+    description: 'Dimension: marketing promotions and the channels they ran on.'
+    synonyms:
+    - promotion
+    - promotions
+    - promo
+    - campaign
+    - discount
+    - marketing
+    columns:
+      p_promo_sk: promotion key
+      p_start_date_sk: start date (join date_dim)
+      p_end_date_sk: end date (join date_dim)
+      p_item_sk: promoted item (join item)
+      p_response_target: target responses
+      p_promo_name: promotion name
+      p_channel_dmail: Y = ran by direct mail
+      p_channel_email: Y = ran by email
+      p_channel_catalog: Y = ran in catalog
+      p_channel_tv: Y = ran on TV
+      p_channel_radio: Y = ran on radio
+      p_channel_press: Y = ran in press
+      p_channel_event: Y = ran at events
+      p_channel_demo: Y = ran as in-store demo
+  reason:
+    description: 'Dimension: reasons customers give for returns.'
+    synonyms:
+    - reason
+    - return reason
+    - why returned
+    columns:
+      r_reason_sk: reason key
+      r_reason_desc: reason text
+    enums:
+      r_reason_desc:
+      - Did not fit
+      - Did not get it on time
+      - Did not like the color
+      - Did not like the make
+      - Did not like the model
+      - Did not like the warranty
+      - Does not work with a product that I have
+      - duplicate purchase
+      - Found a better extended warranty in a store
+      - Found a better price in a store
+      - Gift exchange
+      - it is a girl
+      - its is a boy
+      - Lost my job
+      - No service location in my area
+      - Not the product that was ordred
+      - Not working any more
+      - Package was damaged
+      - Parts missing
+      - reason 23
+      - reason 24
+      - reason 25
+      - reason 26
+      - reason 27
+      - reason 28
+      - reason 29
+      - reason 31
+      - reason 32
+      - reason 33
+      - reason 34
+      - reason 35
+      - Stopped working
+      - unauthoized purchase
+      - Wrong size
+  ship_mode:
+    description: 'Dimension: shipping methods (type, carrier, code).'
+    synonyms:
+    - shipping
+    - ship mode
+    - carrier
+    - delivery
+    - shipping method
+    columns:
+      sm_ship_mode_sk: ship mode key
+      sm_type: service level
+      sm_code: transport
+      sm_carrier: carrier
+    enums:
+      sm_type:
+      - EXPRESS
+      - LIBRARY
+      - NEXT DAY
+      - OVERNIGHT
+      - REGULAR
+      - TWO DAY
+      sm_code:
+      - AIR
+      - BIKE
+      - SEA
+      - SURFACE
+      sm_carrier:
+      - AIRBORNE
+      - ALLIANCE
+      - BARIAN
+      - BOXBUNDLES
+      - DHL
+      - DIAMOND
+      - FEDEX
+      - GERMA
+      - GREAT EASTERN
+      - HARMSTORF
+      - LATVIAN
+      - MSC
+      - ORIENTAL
+      - PRIVATECARRIER
+      - RUPEKSA
+      - TBS
+      - UPS
+      - USPS
+      - ZHOU
+      - ZOUROS
+  store:
+    description: 'Dimension: physical stores (12) with size, employees, floor space and location.'
+    synonyms:
+    - store
+    - stores
+    - shop
+    - outlet
+    - branch
+    - retail location
+    columns:
+      s_store_sk: store key
+      s_store_name: store name
+      s_number_employees: employees
+      s_floor_space: floor space (sq ft)
+      s_city: city
+      s_county: county
+      s_state: state
+      s_country: country
+      s_tax_percentage: sales tax rate
+  store_returns:
+    description: 'Fact: one row per item line returned to a store; links to the sale by item and ticket number.'
+    synonyms:
+    - store returns
+    - returns
+    - refunds
+    - returned items
+    columns:
+      sr_returned_date_sk: date returned (join date_dim.d_date_sk)
+      sr_return_time_sk: time returned (join time_dim)
+      sr_item_sk: item (join item.i_item_sk)
+      sr_customer_sk: customer (join customer.c_customer_sk)
+      sr_cdemo_sk: customer demographics at purchase (join customer_demographics.cd_demo_sk)
+      sr_hdemo_sk: household demographics at purchase (join household_demographics.hd_demo_sk)
+      sr_addr_sk: customer address at purchase (join customer_address.ca_address_sk)
+      sr_store_sk: store (join store.s_store_sk)
+      sr_reason_sk: return reason (join reason.r_reason_sk)
+      sr_ticket_number: receipt/basket number; COUNT(DISTINCT) = number of store transactions
+      sr_return_quantity: units returned
+      sr_return_amt: amount refunded for the returned units (use for returns value)
+      sr_return_tax: tax refunded
+      sr_return_amt_inc_tax: refund including tax
+      sr_fee: return handling fee
+      sr_return_ship_cost: shipping cost of the return
+      sr_refunded_cash: refunded in cash
+      sr_reversed_charge: charge reversed
+      sr_store_credit: refunded as store credit
+      sr_net_loss: loss on the return
+  store_sales:
+    description: 'Fact: one row per item line sold in a physical store (2.9M rows). A basket/receipt is ss_ticket_number.'
+    synonyms:
+    - store sales
+    - in-store sales
+    - store purchases
+    - receipts
+    - baskets
+    - tickets
+    - sales
+    - revenue
+    - transactions
+    columns:
+      ss_sold_date_sk: date of sale (join date_dim.d_date_sk)
+      ss_sold_time_sk: time of sale (join time_dim.t_time_sk)
+      ss_item_sk: item (join item.i_item_sk)
+      ss_customer_sk: customer (join customer.c_customer_sk)
+      ss_cdemo_sk: customer demographics at purchase (join customer_demographics.cd_demo_sk)
+      ss_hdemo_sk: household demographics at purchase (join household_demographics.hd_demo_sk)
+      ss_addr_sk: customer address at purchase (join customer_address.ca_address_sk)
+      ss_store_sk: store (join store.s_store_sk)
+      ss_promo_sk: promotion applied (join promotion.p_promo_sk)
+      ss_ticket_number: receipt/basket number; COUNT(DISTINCT) = number of store transactions
+      ss_quantity: units sold
+      ss_wholesale_cost: unit wholesale cost
+      ss_list_price: unit list price
+      ss_sales_price: unit price actually charged
+      ss_ext_discount_amt: line discount amount
+      ss_ext_sales_price: line revenue = quantity x sales_price (use for sales/revenue)
+      ss_ext_wholesale_cost: line wholesale cost
+      ss_ext_list_price: line value at list price
+      ss_ext_tax: line sales tax
+      ss_coupon_amt: coupon amount applied
+      ss_net_paid: amount paid, after discounts and coupons, before tax
+      ss_net_paid_inc_tax: amount paid including tax
+      ss_net_profit: line profit = net paid minus wholesale cost (use for profit/margin)
+  time_dim:
+    description: 'Dimension: time of day (one row per second). *_time_sk joins to t_time_sk; use t_hour, t_shift, t_meal_time.'
+    synonyms:
+    - time
+    - hour
+    - time of day
+    - shift
+    - morning
+    - evening
+    - lunch
+    - dinner
+    columns:
+      t_time_sk: time key
+      t_hour: hour 0-23
+      t_minute: minute
+      t_am_pm: AM or PM
+      t_shift: work shift
+      t_sub_shift: part of day
+      t_meal_time: breakfast, lunch, dinner or empty
+    enums:
+      t_am_pm:
+      - AM
+      - PM
+      t_shift:
+      - first
+      - second
+      - third
+      t_sub_shift:
+      - afternoon
+      - evening
+      - morning
+      - night
+      t_meal_time:
+      - breakfast
+      - dinner
+      - lunch
+  warehouse:
+    description: 'Dimension: warehouses (5) that fulfil catalog and web orders and hold inventory.'
+    synonyms:
+    - warehouse
+    - warehouses
+    - distribution center
+    - fulfilment center
+    columns:
+      w_warehouse_sk: warehouse key
+      w_warehouse_name: warehouse name
+      w_warehouse_sq_ft: size (sq ft)
+      w_city: city
+      w_county: county
+      w_state: state
+      w_country: country
+  web_page:
+    description: 'Dimension: pages of the web sites (type, size, links, images).'
+    synonyms:
+    - web page
+    - page
+    - landing page
+    columns:
+      wp_web_page_sk: web page key
+      wp_creation_date_sk: created (join date_dim)
+      wp_access_date_sk: last accessed (join date_dim)
+      wp_autogen_flag: Y = auto-generated
+      wp_customer_sk: owning customer (join customer)
+      wp_type: page type
+      wp_char_count: characters
+      wp_link_count: links
+      wp_image_count: images
+      wp_max_ad_count: max ads
+    enums:
+      wp_type:
+      - ad
+      - dynamic
+      - feedback
+      - general
+      - order
+      - protected
+      - welcome
+  web_returns:
+    description: 'Fact: one row per web order line returned; links to the sale by item and order number.'
+    synonyms:
+    - web returns
+    - online returns
+    - returns
+    - refunds
+    columns:
+      wr_returned_date_sk: date returned (join date_dim.d_date_sk)
+      wr_returned_time_sk: time returned (join time_dim)
+      wr_item_sk: item (join item.i_item_sk)
+      wr_refunded_customer_sk: customer refunded (join customer)
+      wr_refunded_cdemo_sk: refunded customer's demographics
+      wr_refunded_hdemo_sk: refunded customer's household
+      wr_refunded_addr_sk: refunded customer's address
+      wr_returning_customer_sk: customer who returned it (join customer)
+      wr_returning_cdemo_sk: returning customer's demographics
+      wr_returning_hdemo_sk: returning customer's household
+      wr_returning_addr_sk: returning customer's address
+      wr_web_page_sk: web page (join web_page)
+      wr_reason_sk: return reason (join reason.r_reason_sk)
+      wr_order_number: order number; COUNT(DISTINCT) = number of orders
+      wr_return_quantity: units returned
+      wr_return_amt: amount refunded for the returned units (use for returns value)
+      wr_return_tax: tax refunded
+      wr_return_amt_inc_tax: refund including tax
+      wr_fee: return handling fee
+      wr_return_ship_cost: shipping cost of the return
+      wr_refunded_cash: refunded in cash
+      wr_reversed_charge: charge reversed
+      wr_account_credit: refunded as account credit
+      wr_net_loss: loss on the return
+  web_sales:
+    description: 'Fact: one row per item line ordered on the web sites (0.7M rows). An order is ws_order_number.'
+    synonyms:
+    - web sales
+    - online sales
+    - internet sales
+    - e-commerce
+    - online orders
+    - sales
+    - revenue
+    - orders
+    columns:
+      ws_sold_date_sk: date of sale (join date_dim.d_date_sk)
+      ws_sold_time_sk: time of sale (join time_dim.t_time_sk)
+      ws_ship_date_sk: date shipped (join date_dim.d_date_sk)
+      ws_item_sk: item (join item.i_item_sk)
+      ws_bill_customer_sk: billed (purchasing) customer (join customer)
+      ws_bill_cdemo_sk: billed customer's demographics (join customer_demographics)
+      ws_bill_hdemo_sk: billed customer's household (join household_demographics)
+      ws_bill_addr_sk: billing address (join customer_address)
+      ws_ship_customer_sk: customer shipped to (join customer)
+      ws_ship_cdemo_sk: ship-to customer's demographics
+      ws_ship_hdemo_sk: ship-to household
+      ws_ship_addr_sk: shipping address (join customer_address)
+      ws_web_page_sk: web page (join web_page)
+      ws_web_site_sk: web site (join web_site)
+      ws_ship_mode_sk: shipping method (join ship_mode)
+      ws_warehouse_sk: warehouse (join warehouse)
+      ws_promo_sk: promotion applied (join promotion.p_promo_sk)
+      ws_order_number: order number; COUNT(DISTINCT) = number of orders
+      ws_quantity: units sold
+      ws_wholesale_cost: unit wholesale cost
+      ws_list_price: unit list price
+      ws_sales_price: unit price actually charged
+      ws_ext_discount_amt: line discount amount
+      ws_ext_sales_price: line revenue = quantity x sales_price (use for sales/revenue)
+      ws_ext_wholesale_cost: line wholesale cost
+      ws_ext_list_price: line value at list price
+      ws_ext_tax: line sales tax
+      ws_coupon_amt: coupon amount applied
+      ws_ext_ship_cost: line shipping cost charged
+      ws_net_paid: amount paid, after discounts and coupons, before tax
+      ws_net_paid_inc_tax: amount paid including tax
+      ws_net_paid_inc_ship: amount paid including shipping
+      ws_net_paid_inc_ship_tax: amount paid including shipping and tax
+      ws_net_profit: line profit = net paid minus wholesale cost (use for profit/margin)
+  web_site:
+    description: 'Dimension: web sites (storefronts) that take web orders.'
+    synonyms:
+    - web site
+    - website
+    - site
+    - online store
+    columns:
+      web_site_sk: web site key
+      web_name: site name
+      web_open_date_sk: opened (join date_dim)
+      web_city: city
+      web_county: county
+      web_state: state
+      web_country: country
+    enums:
+      web_name:
+      - site_0
+      - site_1
+      - site_2
+      - site_3
+      - site_4
+metrics:
+- name: store_sales_revenue
+  description: 'In-store revenue: line revenue of store sales'
+  expression: SUM(ss_ext_sales_price)
+  tables:
+  - store_sales
+  synonyms:
+  - store sales
+  - store revenue
+  - in-store sales
+  - in-store revenue
+  unit: currency
+- name: catalog_sales_revenue
+  description: 'Catalog revenue: line revenue of catalog orders'
+  expression: SUM(cs_ext_sales_price)
+  tables:
+  - catalog_sales
+  synonyms:
+  - catalog sales
+  - catalog revenue
+  - mail order sales
+  unit: currency
+- name: web_sales_revenue
+  description: 'Web revenue: line revenue of web orders'
+  expression: SUM(ws_ext_sales_price)
+  tables:
+  - web_sales
+  synonyms:
+  - web sales
+  - web revenue
+  - online sales
+  - online revenue
+  - internet sales
+  unit: currency
+- name: store_net_profit
+  description: Profit on store sales
+  expression: SUM(ss_net_profit)
+  tables:
+  - store_sales
+  synonyms:
+  - store profit
+  - in-store profit
+  unit: currency
+- name: catalog_net_profit
+  description: Profit on catalog sales
+  expression: SUM(cs_net_profit)
+  tables:
+  - catalog_sales
+  synonyms:
+  - catalog profit
+  unit: currency
+- name: web_net_profit
+  description: Profit on web sales
+  expression: SUM(ws_net_profit)
+  tables:
+  - web_sales
+  synonyms:
+  - web profit
+  - online profit
+  unit: currency
+- name: store_returns_amount
+  description: Value refunded on store returns
+  expression: SUM(sr_return_amt)
+  tables:
+  - store_returns
+  synonyms:
+  - store returns
+  - store refunds
+  - returned value
+  unit: currency
+- name: web_returns_amount
+  description: Value refunded on web returns
+  expression: SUM(wr_return_amt)
+  tables:
+  - web_returns
+  synonyms:
+  - web returns
+  - online returns
+  unit: currency
+- name: catalog_returns_amount
+  description: Value refunded on catalog returns
+  expression: SUM(cr_return_amount)
+  tables:
+  - catalog_returns
+  synonyms:
+  - catalog returns
+  unit: currency
+examples:
+- question: Store sales revenue by year
+  tags:
+  - store
+  - revenue
+  - year
+  - date
+  sql: SELECT d.d_year, SUM(ss.ss_ext_sales_price) AS store_sales_revenue FROM store_sales ss JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk
+    GROUP BY d.d_year ORDER BY d.d_year LIMIT 500
+- question: Top item categories by web sales in 2001
+  tags:
+  - web
+  - category
+  - top
+  - item
+  - year
+  sql: SELECT i.i_category, SUM(ws.ws_ext_sales_price) AS web_sales_revenue FROM web_sales ws JOIN item i ON i.i_item_sk = ws.ws_item_sk
+    JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year = 2001 GROUP BY i.i_category ORDER BY web_sales_revenue DESC
+    LIMIT 10
+- question: Revenue by channel for 2002
+  tags:
+  - channel
+  - revenue
+  - all channels
+  - union
+  sql: SELECT channel, SUM(revenue) AS revenue FROM (SELECT 'store' AS channel, ss.ss_ext_sales_price AS revenue FROM store_sales ss
+    JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk WHERE d.d_year = 2002 UNION ALL SELECT 'catalog' AS channel, cs.cs_ext_sales_price
+    AS revenue FROM catalog_sales cs JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk WHERE d.d_year = 2002 UNION ALL SELECT 'web'
+    AS channel, ws.ws_ext_sales_price AS revenue FROM web_sales ws JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year
+    = 2002) s GROUP BY channel ORDER BY revenue DESC LIMIT 500
+- question: Store return rate by store
+  tags:
+  - return rate
+  - store
+  - returns
+  sql: SELECT s.s_store_name, SUM(sr.sr_return_quantity) * 1.0 / NULLIF(SUM(ss.ss_quantity), 0) AS return_rate FROM store_sales ss JOIN
+    store s ON s.s_store_sk = ss.ss_store_sk LEFT JOIN store_returns sr ON sr.sr_item_sk = ss.ss_item_sk AND sr.sr_ticket_number = ss.ss_ticket_number
+    GROUP BY s.s_store_name ORDER BY return_rate DESC LIMIT 500
+- question: Customers by state
+  tags:
+  - customer
+  - state
+  - count
+  - address
+  sql: SELECT ca.ca_state, COUNT(*) AS customers FROM customer c JOIN customer_address ca ON ca.ca_address_sk = c.c_current_addr_sk
+    GROUP BY ca.ca_state ORDER BY customers DESC LIMIT 500

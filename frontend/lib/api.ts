@@ -1,25 +1,26 @@
-import type { ChatResponsePayload, DashboardLog, DashboardMetrics, DashboardSession, HistoryMessagePayload, SchemaPayload } from "./types";
+import type { ChatResponsePayload, DashboardLog, DashboardMetrics, DashboardSession, HistoryMessagePayload, ModelProvider, ModelsPayload, SchemaPayload, DomainPayload } from "./types";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8001";
-const API_KEY = process.env.NEXT_PUBLIC_DATA_GENIE_API_KEY;
-const headers = (): Record<string, string> => ({ "Content-Type": "application/json", ...(API_KEY ? { "X-API-Key": API_KEY } : {}) });
-const authHeaders = (): Record<string, string> => (API_KEY ? { "X-API-Key": API_KEY } : {});
+// Same-origin: requests go to this app's /api/* proxy (app/api/[...path]/route.ts),
+// which forwards them to the API with the user's identity. No key is ever in the bundle.
+const API_BASE = "";
+const headers = (): Record<string, string> => ({ "Content-Type": "application/json" });
+const authHeaders = (): Record<string, string> => ({});
 
-export async function postChat(message: string, conversationId?: string): Promise<ChatResponsePayload> {
+export async function postChat(message: string, conversationId?: string, model?: ModelProvider): Promise<ChatResponsePayload> {
   const res = await fetch(`${API_BASE}/api/chat`, {
     method: "POST",
     headers: headers(),
-    body: JSON.stringify({ message, conversation_id: conversationId }),
+    body: JSON.stringify({ message, conversation_id: conversationId, model }),
   });
   if (!res.ok) throw new Error(`Chat failed: ${res.status} ${await res.text()}`);
   return res.json();
 }
 
-export async function postClarify(conversationId: string, answers: string): Promise<ChatResponsePayload> {
+export async function postClarify(conversationId: string, answers: string, model?: ModelProvider): Promise<ChatResponsePayload> {
   const res = await fetch(`${API_BASE}/api/clarify`, {
     method: "POST",
     headers: headers(),
-    body: JSON.stringify({ conversation_id: conversationId, answers }),
+    body: JSON.stringify({ conversation_id: conversationId, answers, model }),
   });
   if (!res.ok) throw new Error(`Clarify failed: ${res.status} ${await res.text()}`);
   return res.json();
@@ -56,6 +57,18 @@ export async function getHistory(conversationId: string): Promise<HistoryMessage
   return (await res.json()).messages || [];
 }
 
+export async function getDomain(): Promise<DomainPayload> {
+  const res = await fetch(`${API_BASE}/api/domain`, { headers: authHeaders() });
+  if (!res.ok) throw new Error(`Could not load dataset info: ${res.status}`);
+  return res.json();
+}
+
+export async function getModels(): Promise<ModelsPayload> {
+  const res = await fetch(`${API_BASE}/api/models`, { headers: authHeaders() });
+  if (!res.ok) throw new Error(`Could not load models: ${res.status}`);
+  return res.json();
+}
+
 export async function getSchema(): Promise<SchemaPayload> {
   const res = await fetch(`${API_BASE}/api/schema`, { headers: authHeaders() });
   if (!res.ok) throw new Error(`Could not load schema: ${res.status}`);
@@ -68,14 +81,15 @@ export function streamChat(
   conversationId: string | undefined,
   onStatus: (stage: string) => void,
   onDone: (payload: ChatResponsePayload) => void,
-  onError: (msg: string) => void
+  onError: (msg: string) => void,
+  model?: ModelProvider
 ) {
   fetch(`${API_BASE}/api/chat/stream`, {
     method: "POST",
     headers: headers(),
-    body: JSON.stringify({ message, conversation_id: conversationId }),
+    body: JSON.stringify({ message, conversation_id: conversationId, model }),
   }).then(async (res) => {
-    if (!res.ok || !res.body) throw new Error(`Stream failed: ${res.status}`);
+    if (!res.ok || !res.body) throw new Error(`Stream failed: ${res.status} ${res.body ? await res.text() : ""}`.trim());
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";

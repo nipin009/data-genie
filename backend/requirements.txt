@@ -1,7 +1,12 @@
+# Runtime dependencies of the API image. Development and test tools are in
+# requirements-dev.txt.
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
+gunicorn==23.0.0
 sqlalchemy==2.0.36
-psycopg2-binary==2.9.10
+# Built from source against libpq in the image (the psycopg2 maintainers advise
+# against psycopg2-binary in production); requirements-dev.txt uses the wheel.
+psycopg2==2.9.10
 sqlglot==25.6.0
 langgraph==0.2.60
 langchain-core==0.3.28
@@ -10,6 +15,6 @@ pydantic-settings==2.7.0
 python-dotenv==1.0.1
 sse-starlette==2.2.1
 pyyaml==6.0.2
-pytest==8.3.4
 httpx==0.28.1
-faker==30.7.0
+PyJWT[crypto]==2.10.1
+redis==5.2.1
