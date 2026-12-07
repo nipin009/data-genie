@@ -23,6 +23,7 @@ export default function ChatMessageView({ msg, conversationId, onResolved, onSwi
         {showChart && <ChartView chartType={msg.chart?.type || "bar"} x={msg.chart?.x} y={msg.chart?.y} columns={msg.columns || []} rows={msg.rows || []} />}
         {msg.feedbackMessageId && onFeedback && (
           <div className="mt-2 flex items-center gap-1 text-xs text-slate-500">
+            {msg.model && <span className="mr-2 rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-400" title="Model that answered">{msg.model.replace(":", " · ")}</span>}
             <span>Was this useful?</span>
             <button aria-label="Helpful response" onClick={() => onFeedback(msg.feedbackMessageId!, "up")}
               className={`rounded px-1.5 py-0.5 hover:bg-slate-800 ${msg.feedbackRating === "up" ? "bg-emerald-500/20 text-emerald-300" : "hover:text-slate-300"}`}>👍</button>

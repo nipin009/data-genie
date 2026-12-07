@@ -8,7 +8,7 @@ function pretty(name: string) {
   return name.replace(/^dg_/, "").replaceAll("_", " ");
 }
 
-export default function SchemaExplorer() {
+export default function SchemaExplorer({ onPick }: { onPick?: (table: string) => void } = {}) {
   const [schema, setSchema] = useState<SchemaPayload | null>(null);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState<Set<string>>(new Set());
@@ -17,7 +17,7 @@ export default function SchemaExplorer() {
   useEffect(() => {
     getSchema().then((data) => {
       setSchema(data);
-      setOpen(new Set(Object.keys(data.tables).slice(0, 1)));
+      setOpen(new Set());
     }).catch((err: unknown) => setError(err instanceof Error ? err.message : "Could not load schema."));
   }, []);
 
@@ -60,7 +60,11 @@ export default function SchemaExplorer() {
               </button>
               {expanded && (
                 <div className="border-t border-slate-800 px-3 py-3">
-                  <p className="mb-2 text-xs text-slate-400">{pretty(name)} · primary key: <span className="font-mono text-amber-200">{table.primary_keys.join(", ") || "—"}</span></p>
+                  <div className="mb-2 flex items-center gap-2">
+                    <p className="mr-auto text-xs text-slate-400">{pretty(name)} · primary key: <span className="font-mono text-amber-200">{table.primary_keys.join(", ") || "—"}</span>
+                      {typeof table.row_count === "number" && <> · ~{table.row_count.toLocaleString()} rows</>}</p>
+                    {onPick && <button onClick={() => onPick(name)} className="rounded-md border border-sky-500/40 px-2 py-0.5 text-[11px] text-sky-200 hover:bg-sky-500/20">Ask about this table</button>}
+                  </div>
                   <div className="flex flex-wrap gap-1.5">
                     {table.columns.map((column) => (
                       <span key={column} className={`rounded-md border px-2 py-1 font-mono text-[11px] ${table.primary_keys.includes(column) ? "border-amber-400/40 bg-amber-400/10 text-amber-100" : "border-slate-700 bg-slate-800 text-slate-300"}`}>

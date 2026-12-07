@@ -12,3 +12,8 @@ venv/
 node_modules/
 .next/
 backend/.pytest_cache/
+# Benchmark, golden-set and load-test output (rewritten by every run)
+backend/benchmark/results/
+
+# TypeScript incremental build cache
+*.tsbuildinfo

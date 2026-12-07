@@ -8,75 +8,45 @@ import json
 import uuid
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import inspect, text
+from sqlalchemy import text
 
-from .db import get_engine
-from .logging_config import log
+from .db import get_app_engine as get_engine
 
-_ready_engines: set[str] = set()
-
+_ready_engines: set = set()
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class MigrationsPending(RuntimeError):
+    """The database is behind the code; run ``python -m scripts.migrate``."""
+
+
 def ensure_tables() -> None:
-    """Create local-dev tables; production Compose creates them during DB init."""
+    """Make sure Data Genie's tables are at the current migration version.
+
+    With AUTO_MIGRATE (default outside production) pending migrations are
+    applied here, for local development and tests. Otherwise request code never
+    runs DDL: a database behind the code raises MigrationsPending, which
+    readiness reports, and ``python -m scripts.migrate`` fixes.
+    """
+    from .config import get_settings
+    from . import migrations
     engine = get_engine()
     key = str(engine.url)
     if key in _ready_engines:
         return
-    ddl = [
-        """CREATE TABLE IF NOT EXISTS datagenie_sessions (
-            conversation_id VARCHAR(80) PRIMARY KEY,
-            owner_id VARCHAR(80) NOT NULL DEFAULT 'local',
-            created_at TIMESTAMP NOT NULL,
-            updated_at TIMESTAMP NOT NULL,
-            pending_clarification TEXT NOT NULL DEFAULT '{}'
-        )""",
-        """CREATE TABLE IF NOT EXISTS datagenie_messages (
-            message_id VARCHAR(40) PRIMARY KEY,
-            conversation_id VARCHAR(80) NOT NULL REFERENCES datagenie_sessions(conversation_id) ON DELETE CASCADE,
-            role VARCHAR(20) NOT NULL, content TEXT NOT NULL, metadata TEXT, created_at TIMESTAMP NOT NULL
-        )""",
-        """CREATE TABLE IF NOT EXISTS datagenie_request_logs (
-            log_id VARCHAR(40) PRIMARY KEY, conversation_id VARCHAR(80), request_text TEXT NOT NULL,
-            classification VARCHAR(40), sql_text TEXT, selected_tables TEXT, row_count INTEGER,
-            latency_ms INTEGER, status VARCHAR(20) NOT NULL, error_text TEXT, created_at TIMESTAMP NOT NULL
-        )""",
-        """CREATE TABLE IF NOT EXISTS datagenie_feedback (
-            feedback_id VARCHAR(40) PRIMARY KEY,
-            message_id VARCHAR(40) NOT NULL UNIQUE REFERENCES datagenie_messages(message_id) ON DELETE CASCADE,
-            rating VARCHAR(10) NOT NULL,
-            comment TEXT,
-            created_at TIMESTAMP NOT NULL,
-            updated_at TIMESTAMP NOT NULL
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_datagenie_messages_session ON datagenie_messages(conversation_id, created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_datagenie_logs_created ON datagenie_request_logs(created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_datagenie_feedback_message ON datagenie_feedback(message_id)",
-    ]
-    try:
-        with engine.begin() as conn:
-            for statement in ddl:
-                conn.execute(text(statement))
-        # Existing local databases from before metadata support need a small,
-        # non-destructive migration. Fresh Compose databases get this column
-        # from 03_memory.sql.
-        columns = {c["name"] for c in inspect(engine).get_columns("datagenie_messages")}
-        if "metadata" not in columns:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE datagenie_messages ADD COLUMN metadata TEXT"))
-        session_columns = {c["name"] for c in inspect(engine).get_columns("datagenie_sessions")}
-        if "owner_id" not in session_columns:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE datagenie_sessions ADD COLUMN owner_id VARCHAR(80) NOT NULL DEFAULT 'local'"))
-        _ready_engines.add(key)
-    except Exception as exc:
-        # The restricted production role cannot issue DDL. Compose creates the
-        # tables through backend/data/init/03_memory.sql before the API starts.
-        log.debug("operational table DDL skipped: %s", exc)
-        _ready_engines.add(key)
+    settings = get_settings()
+    auto = settings.AUTO_MIGRATE if settings.AUTO_MIGRATE is not None else settings.APP_ENV != "production"
+    if auto:
+        migrations.migrate(engine)
+    else:
+        behind = migrations.pending(engine)
+        if behind:
+            raise MigrationsPending(
+                f"database is at migration {migrations.current_version(engine)}, code needs "
+                f"{migrations.LATEST}; run python -m scripts.migrate")
+    _ready_engines.add(key)
 
 
 def get_or_create(cid: Optional[str], owner_id: str = "local", allow_admin: bool = False) -> str:
@@ -164,18 +134,48 @@ def pop_pending(cid: str, owner_id: str = "local", allow_admin: bool = False) ->
 
 
 def log_request(conversation_id: str, request_text: str, result: Optional[Dict[str, Any]], latency_ms: int,
-                error: Optional[str] = None) -> None:
+                error: Optional[str] = None, principal: Optional[str] = None) -> None:
     ensure_tables()
     result = result or {}
+    trace = result.get("trace") or {}
     with get_engine().begin() as conn:
         conn.execute(text("""INSERT INTO datagenie_request_logs
             (log_id, conversation_id, request_text, classification, sql_text, selected_tables,
-             row_count, latency_ms, status, error_text, created_at)
-            VALUES (:id, :cid, :request, :classification, :sql, :tables, :rows, :latency, :status, :error, :created)"""),
+             row_count, latency_ms, status, error_text, created_at, error_code, timings, llm_calls,
+             llm_tokens, cache_hit, repair_count, guardrail_codes, principal, model)
+            VALUES (:id, :cid, :request, :classification, :sql, :tables, :rows, :latency, :status, :error,
+                    :created, :error_code, :timings, :llm_calls, :llm_tokens, :cache_hit, :repairs, :codes,
+                    :principal, :model)"""),
             {"id": uuid.uuid4().hex, "cid": conversation_id, "request": request_text,
              "classification": result.get("classification"), "sql": result.get("sql"),
              "tables": json.dumps(result.get("selected_tables") or []), "rows": result.get("row_count", 0),
-             "latency": latency_ms, "status": "error" if error else "ok", "error": error, "created": _now()})
+             "latency": latency_ms, "status": "error" if error else "ok",
+             # Internal detail for operators; never returned to chat clients.
+             "error": error or result.get("validation_error"), "created": _now(),
+             "error_code": result.get("error_code"),
+             "timings": json.dumps(trace.get("timings") or {}),
+             "llm_calls": int(trace.get("llm_calls") or 0), "llm_tokens": int(trace.get("llm_tokens") or 0),
+             "cache_hit": 1 if trace.get("cache_hit") else 0, "repairs": int(result.get("repair_count") or 0),
+             "codes": json.dumps(trace.get("guardrail_codes") or []),
+             "principal": principal or trace.get("principal"), "model": result.get("model")})
+
+
+def record_admin_access(principal: str, role: str, action: str, detail: str = "") -> None:
+    """Audit trail for access to audit data and admin controls (who looked at what)."""
+    ensure_tables()
+    with get_engine().begin() as conn:
+        conn.execute(text("""INSERT INTO datagenie_admin_audit (audit_id, principal, role, action, detail, created_at)
+            VALUES (:id, :p, :r, :a, :d, :t)"""),
+            {"id": uuid.uuid4().hex, "p": principal, "r": role, "a": action[:120], "d": (detail or "")[:2000],
+             "t": _now()})
+
+
+def admin_audit(limit: int = 200) -> List[Dict[str, Any]]:
+    ensure_tables()
+    with get_engine().connect() as conn:
+        rows = conn.execute(text("""SELECT principal, role, action, detail, created_at FROM datagenie_admin_audit
+            ORDER BY created_at DESC LIMIT :n"""), {"n": limit}).mappings().all()
+    return [dict(r) for r in rows]
 
 
 def record_feedback(message_id: str, rating: str, comment: Optional[str], owner_id: str = "local",
@@ -221,6 +221,21 @@ def dashboard_logs(limit: int = 100) -> List[Dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def _percentile(values: List[float], pct: int) -> Optional[float]:
+    """Nearest-rank percentile; intuitive for small windows as well."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[max(0, (pct * len(ordered) + 99) // 100 - 1)]
+
+
+def _json_field(raw: Any, default: Any) -> Any:
+    try:
+        return json.loads(raw) if raw else default
+    except (TypeError, json.JSONDecodeError):
+        return default
+
+
 def summarize_request_logs(logs: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Return portable, privacy-safe operational aggregates for the dashboard.
 
@@ -232,21 +247,50 @@ def summarize_request_logs(logs: List[Dict[str, Any]]) -> Dict[str, Any]:
     total = len(logs)
     successful = sum(1 for item in logs if item.get("status") == "ok")
     failed = total - successful
-    latency = sorted(int(item["latency_ms"]) for item in logs if item.get("latency_ms") is not None)
-    # Nearest-rank p95 keeps the metric intuitive for small windows as well.
-    p95 = latency[max(0, (95 * len(latency) + 99) // 100 - 1)] if latency else None
+    latency = [int(item["latency_ms"]) for item in logs if item.get("latency_ms") is not None]
     classifications: Dict[str, int] = {}
     for item in logs:
         label = item.get("classification") or "unknown"
         classifications[label] = classifications.get(label, 0) + 1
+
+    # Guardrail and efficiency signals.
+    blocked: Dict[str, int] = {}
+    triggered: Dict[str, int] = {}
+    node_times: Dict[str, List[float]] = {}
+    llm_calls: List[int] = []
+    cache_hits = 0
+    repaired = repaired_ok = 0
+    for item in logs:
+        code = item.get("error_code")
+        if code:
+            blocked[code] = blocked.get(code, 0) + 1
+        for event in _json_field(item.get("guardrail_codes"), []):
+            triggered[event] = triggered.get(event, 0) + 1
+        for node, ms in _json_field(item.get("timings"), {}).items():
+            node_times.setdefault(node, []).append(float(ms))
+        if item.get("llm_calls") is not None:
+            llm_calls.append(int(item["llm_calls"]))
+        cache_hits += 1 if item.get("cache_hit") else 0
+        if item.get("repair_count"):
+            repaired += 1
+            repaired_ok += 0 if code else 1
     return {
         "window_requests": total,
         "successful_requests": successful,
         "failed_requests": failed,
         "failure_rate": round(failed / total, 4) if total else 0.0,
         "avg_latency_ms": round(sum(latency) / len(latency), 1) if latency else None,
-        "p95_latency_ms": p95,
+        "p50_latency_ms": _percentile(latency, 50),
+        "p95_latency_ms": _percentile(latency, 95),
         "classification_counts": dict(sorted(classifications.items())),
+        "blocked_by_code": dict(sorted(blocked.items())),
+        "block_rate": round(sum(blocked.values()) / total, 4) if total else 0.0,
+        "guardrail_events": dict(sorted(triggered.items())),
+        "repair_success_rate": round(repaired_ok / repaired, 4) if repaired else None,
+        "cache_hit_rate": round(cache_hits / total, 4) if total else 0.0,
+        "avg_llm_calls": round(sum(llm_calls) / len(llm_calls), 2) if llm_calls else None,
+        "node_latency_ms": {node: {"p50": _percentile(v, 50), "p95": _percentile(v, 95)}
+                            for node, v in sorted(node_times.items())},
     }
 
 
@@ -254,7 +298,8 @@ def dashboard_metrics(limit: int = 1000) -> Dict[str, Any]:
     """Summarize the most recent audit records for operational monitoring."""
     ensure_tables()
     with get_engine().connect() as conn:
-        rows = conn.execute(text("""SELECT classification, latency_ms, status
+        rows = conn.execute(text("""SELECT classification, latency_ms, status, error_code, timings,
+            llm_calls, cache_hit, repair_count, guardrail_codes
             FROM datagenie_request_logs ORDER BY created_at DESC LIMIT :limit"""),
             {"limit": limit}).mappings().all()
     metrics = summarize_request_logs([dict(row) for row in rows])
@@ -269,6 +314,26 @@ def dashboard_metrics(limit: int = 1000) -> Dict[str, Any]:
     return metrics
 
 
+def negative_feedback_cases(limit: int = 200) -> List[Dict[str, Any]]:
+    """Thumbs-down answers with the user question that produced them."""
+    ensure_tables()
+    with get_engine().connect() as conn:
+        rows = conn.execute(text("""SELECT f.message_id, f.comment, f.updated_at, m.conversation_id,
+                m.metadata, m.created_at
+            FROM datagenie_feedback f JOIN datagenie_messages m ON m.message_id = f.message_id
+            WHERE f.rating = 'down' ORDER BY f.updated_at DESC LIMIT :limit"""), {"limit": limit}).mappings().all()
+        cases = []
+        for row in rows:
+            question = conn.execute(text("""SELECT content FROM datagenie_messages
+                WHERE conversation_id = :cid AND role = 'user' AND created_at <= :created
+                ORDER BY created_at DESC LIMIT 1"""), {"cid": row["conversation_id"], "created": row["created_at"]}).scalar()
+            metadata = _json_field(row["metadata"], {}) or {}
+            cases.append({"message_id": row["message_id"], "question": question, "comment": row["comment"],
+                          "classification": metadata.get("classification"), "sql": metadata.get("sql"),
+                          "row_count": metadata.get("row_count")})
+    return cases
+
+
 def clear_all() -> None:
     ensure_tables()
     with get_engine().begin() as conn:
@@ -276,3 +341,29 @@ def clear_all() -> None:
         conn.execute(text("DELETE FROM datagenie_request_logs"))
         conn.execute(text("DELETE FROM datagenie_messages"))
         conn.execute(text("DELETE FROM datagenie_sessions"))
+
+
+def purge_older_than(days: int) -> Dict[str, int]:
+    """Delete conversations idle for ``days`` and request logs older than ``days``.
+
+    Run on a schedule (``python -m scripts.purge_old_records``) to enforce the
+    retention period agreed for user questions, SQL and results.
+    """
+    from datetime import timedelta
+    if days <= 0:
+        raise ValueError("days must be positive")
+    ensure_tables()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    stale = "SELECT conversation_id FROM datagenie_sessions WHERE updated_at < :cutoff"
+    counts: Dict[str, int] = {}
+    with get_engine().begin() as conn:
+        counts["feedback"] = conn.execute(text(
+            f"DELETE FROM datagenie_feedback WHERE message_id IN (SELECT message_id FROM datagenie_messages "
+            f"WHERE conversation_id IN ({stale}))"), {"cutoff": cutoff}).rowcount
+        counts["messages"] = conn.execute(text(
+            f"DELETE FROM datagenie_messages WHERE conversation_id IN ({stale})"), {"cutoff": cutoff}).rowcount
+        counts["sessions"] = conn.execute(text(
+            "DELETE FROM datagenie_sessions WHERE updated_at < :cutoff"), {"cutoff": cutoff}).rowcount
+        counts["request_logs"] = conn.execute(text(
+            "DELETE FROM datagenie_request_logs WHERE created_at < :cutoff"), {"cutoff": cutoff}).rowcount
+    return counts

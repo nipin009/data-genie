@@ -2,13 +2,19 @@
 
 Inspects the live database (SQLAlchemy reflection) so the app never assumes
 an unknown schema. Builds:
-  - TableInfo: columns with types, nullability, pk/fk flags, samples
+  - TableInfo: columns with types, nullability, pk/fk flags, row estimates
   - JoinGraph: undirected graph of FK edges for join-path planning
-"""
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+  - a version hash of tables/columns/FKs, used in cache keys
 
-from sqlalchemy import inspect
+Row data is never sampled: samples were unused by prompts and copied personal
+data into process memory. On PostgreSQL, row counts come from one catalog
+query (pg_class.reltuples) rather than a COUNT(*) scan per table.
+"""
+import hashlib
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple, Set
+
+from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 
 from .logging_config import log
@@ -38,7 +44,8 @@ class TableInfo:
         return [c.name for c in self.columns]
 
     def describe(self) -> str:
-        lines = [f"TABLE {self.name} ({len(self.columns)} cols, ~{self.row_count} rows)"]
+        size = f", ~{self.row_count} rows" if self.row_count >= 0 else ""
+        lines = [f"TABLE {self.name} ({len(self.columns)} cols{size})"]
         for c in self.columns:
             flags = []
             if c.is_pk:
@@ -53,19 +60,64 @@ class TableInfo:
 class SchemaSnapshot:
     tables: Dict[str, TableInfo]
     join_edges: List[Tuple[str, str, str, str]]  # (t1, c1, t2, c2)
+    version: str = ""
 
     def table_names(self) -> List[str]:
         return list(self.tables.keys())
 
 
-def extract_schema(engine: Engine, sample_size: int = 3, table_prefix: str = "") -> SchemaSnapshot:
+def compute_schema_version(tables: Dict[str, "TableInfo"], edges: List[Tuple[str, str, str, str]]) -> str:
+    parts = []
+    for name in sorted(tables):
+        parts.append(name + "(" + ",".join(f"{c.name}:{c.type}" for c in tables[name].columns) + ")")
+    parts.extend(".".join(edge) for edge in sorted(edges))
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _estimated_row_counts(engine: Engine, names: List[str]) -> Dict[str, int]:
+    """Row estimates without scanning tables."""
+    if not names:
+        return {}
+    try:
+        with engine.connect() as conn:
+            if engine.dialect.name == "postgresql":
+                rows = conn.execute(text(
+                    "SELECT c.relname, c.reltuples::bigint FROM pg_class c "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'm')"
+                )).all()
+                wanted = set(names)
+                # reltuples is -1 for a table that was never analyzed.
+                return {name: int(count) for name, count in rows if name in wanted and count is not None and count >= 0}
+            # SQLite (local development and tests): tables are small.
+            return {name: int(conn.execute(text(f'SELECT COUNT(*) FROM "{name}"')).scalar() or 0) for name in names}
+    except Exception as e:
+        log.warning("row count estimate failed: %s", e)
+        return {}
+
+
+class SchemaTooLarge(RuntimeError):
+    pass
+
+
+def extract_schema(engine: Engine, sample_size: int = 0, table_prefix: str = "",
+                   only: Optional[Set[str]] = None, max_tables: int = 0) -> SchemaSnapshot:
+    """Reflect tables. ``only`` limits reflection to approved tables (the semantic
+    layer's list), so a warehouse with thousands of tables costs the same as a small
+    one; ``max_tables`` fails loudly instead of scanning an unbounded schema."""
     insp = inspect(engine)
     tables: Dict[str, TableInfo] = {}
     edges: List[Tuple[str, str, str, str]] = []
 
-    # Filter before per-table COUNT/sample work.  Shared databases may contain
+    # Filter before any per-table work. Shared databases may contain
     # thousands of unrelated tables and must not be scanned by this service.
     names = [n for n in insp.get_table_names() if not table_prefix or n.startswith(table_prefix)]
+    if only is not None:
+        names = [n for n in names if n in only]
+    if max_tables and len(names) > max_tables:
+        raise SchemaTooLarge(f"{len(names)} tables to reflect exceeds MAX_REFLECT_TABLES={max_tables}; "
+                             "approve tables in the semantic layer instead")
+    row_counts = _estimated_row_counts(engine, names)
     for tname in sorted(names):
         cols_raw = insp.get_columns(tname)
         pk_raw = insp.get_pk_constraint(tname) or {}
@@ -77,22 +129,6 @@ def extract_schema(engine: Engine, sample_size: int = 3, table_prefix: str = "")
             for lc, rc in zip(fk.get("constrained_columns", []), fk.get("referred_columns", [])):
                 fk_map[lc] = f"{ref_table}.{rc}"
                 edges.append((tname, lc, ref_table or "", rc))
-        # row count + samples (bounded, read-only)
-        row_count = -1
-        samples: Dict[str, List[str]] = {}
-        try:
-            with engine.connect() as conn:
-                from sqlalchemy import text
-                rc = conn.execute(text(f'SELECT COUNT(*) FROM "{tname}"')).scalar()
-                row_count = int(rc or 0)
-                if row_count > 0:
-                    srows = conn.execute(text(f'SELECT * FROM "{tname}" LIMIT {sample_size}')).mappings().all()
-                    for r in srows:
-                        for k, v in dict(r).items():
-                            samples.setdefault(k, []).append("" if v is None else str(v)[:60])
-        except Exception as e:
-            log.warning("schema sample failed for %s: %s", tname, e)
-
         tinfo = TableInfo(
             name=tname,
             columns=[
@@ -103,7 +139,6 @@ def extract_schema(engine: Engine, sample_size: int = 3, table_prefix: str = "")
                     is_pk=c["name"] in pk_cols,
                     is_fk=c["name"] in fk_map,
                     fk_target=fk_map.get(c["name"]),
-                    samples=samples.get(c["name"], []),
                 )
                 for c in cols_raw
             ],
@@ -113,11 +148,11 @@ def extract_schema(engine: Engine, sample_size: int = 3, table_prefix: str = "")
                  "referred_cols": fk.get("referred_columns")}
                 for fk in fk_raw
             ],
-            row_count=row_count,
+            row_count=row_counts.get(tname, -1),
         )
         tables[tname] = tinfo
     log.info("extracted schema: %d tables", len(tables))
-    return SchemaSnapshot(tables=tables, join_edges=edges)
+    return SchemaSnapshot(tables=tables, join_edges=edges, version=compute_schema_version(tables, edges))
 
 
 def find_join_path(snapshot: SchemaSnapshot, source: str, target: str, max_depth: int = 4) -> List[Tuple[str, str, str, str]]:
@@ -151,3 +186,32 @@ def render_join_graph(snapshot: SchemaSnapshot) -> str:
     for t1, c1, t2, c2 in snapshot.join_edges:
         lines.append(f"  {t1}.{c1} -> {t2}.{c2}")
     return "\n".join(lines)
+
+
+def catalog_fingerprint(engine: Engine, names) -> Optional[str]:
+    """Cheap digest of the columns and constraints of ``names`` from pg_catalog.
+
+    Used to decide whether a full re-reflection is needed: the snapshot refreshes
+    when the catalog changes, not merely because a timer expired. None when not
+    available (non-Postgres), which means "reflect again".
+    """
+    if engine.dialect.name != "postgresql" or not names:
+        return None
+    from sqlalchemy import text as _text
+    sql = _text("""
+        SELECT md5(coalesce(string_agg(x, ',' ORDER BY x), '')) FROM (
+          SELECT c.relname || '.' || a.attname || ':' || format_type(a.atttypid, a.atttypmod) AS x
+          FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = current_schema() AND c.relname = ANY(:names) AND a.attnum > 0 AND NOT a.attisdropped
+          UNION ALL
+          SELECT c.relname || '#' || con.conname || ':' || pg_get_constraintdef(con.oid)
+          FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = current_schema() AND c.relname = ANY(:names)
+        ) t""")
+    try:
+        with engine.connect() as conn:
+            return conn.execute(sql, {"names": sorted(names)}).scalar()
+    except Exception:
+        return None

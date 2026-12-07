@@ -1,0 +1,11 @@
+# Lint gate for CI: real errors only (syntax, undefined names, unused imports
+# and variables, import-time problems). Style is not enforced.
+target-version = "py39"
+line-length = 120
+extend-exclude = ["local_db", "backend"]
+
+[lint]
+select = ["E9", "F63", "F7", "F82", "F401", "F811", "F841"]
+
+[lint.per-file-ignores]
+"tests/*" = ["F401", "F841"]

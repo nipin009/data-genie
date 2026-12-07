@@ -1,47 +1,126 @@
-version: "3.9"
+# Data Genie stack. Secrets come from the environment (.env next to this file,
+# or your secret store): POSTGRES_PASSWORD, QUERY_DB_PASSWORD, APP_DB_PASSWORD,
+# FRONTEND_SERVICE_KEY. Generate them with:  openssl rand -hex 24
+#
+#   docker compose up -d --build              # db, redis, model, migrate, api, web
+#   docker compose run --rm seed              # demo data (developer utility)
+#   docker compose -f docker-compose.yml -f docker-compose.sso.yml up -d   # OIDC sign-in
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d   # publish db/api ports locally
+#
+# Only the web app is published on a host port. Postgres, Redis, Ollama and the
+# API are reachable only inside the compose network.
+name: data-genie
+
+x-db-urls: &db-urls
+  DATABASE_URL: postgresql+psycopg2://datagenie_query:${QUERY_DB_PASSWORD:?set QUERY_DB_PASSWORD}@db:5432/datagenie
+  APP_DATABASE_URL: postgresql+psycopg2://datagenie_app:${APP_DB_PASSWORD:?set APP_DB_PASSWORD}@db:5432/datagenie
+  MUTATION_DATABASE_URL: postgresql+psycopg2://datagenie:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/datagenie
+
 services:
   db:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: datagenie
-      POSTGRES_PASSWORD: datagenie
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       POSTGRES_DB: datagenie
-    ports:
-      - "5432:5432"
+      QUERY_DB_PASSWORD: ${QUERY_DB_PASSWORD:?set QUERY_DB_PASSWORD}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD}
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./backend/data/init:/docker-entrypoint-initdb.d:ro
+      - ./backend/data/init/01_roles.sh:/docker-entrypoint-initdb.d/01_roles.sh:ro
       - ./backend/data/schema.sql:/docker-entrypoint-initdb.d/02_schema.sql:ro
+      - ./backend/data/init/04_grants.sql:/docker-entrypoint-initdb.d/04_grants.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U datagenie"]
+      test: ["CMD-SHELL", "pg_isready -U datagenie -d datagenie"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb",
+              "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Model service. Pin OLLAMA_IMAGE by digest in production (ollama/ollama@sha256:...).
+  ollama:
+    image: ${OLLAMA_IMAGE:-ollama/ollama:latest}
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    # GPU hosts: uncomment
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+
+  # Pulls the configured (tested) model once; the API waits for it.
+  model-pull:
+    image: ${OLLAMA_IMAGE:-ollama/ollama:latest}
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["ollama", "pull", "${LLM_MODEL:-qwen2.5:7b}"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+  # Applies migrations to Data Genie's own tables as the table owner, then exits.
+  migrate:
+    build:
+      context: ./backend
+    environment:
+      <<: *db-urls
+      MIGRATION_DATABASE_URL: postgresql+psycopg2://datagenie:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/datagenie
+      APP_ENV: development
+    command: ["python", "-m", "scripts.migrate"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
 
   backend:
     build:
       context: ./backend
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
     environment:
-      DATABASE_URL: postgresql+psycopg2://datagenie_app:datagenie_app@db:5432/datagenie
-    ports:
-      - "8001:8001"
+      <<: *db-urls
+      APP_ENV: ${APP_ENV:-development}
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_BASE_URL: http://ollama:11434
+      LLM_MODEL: ${LLM_MODEL:-qwen2.5:7b}
+      REDIS_URL: redis://redis:6379/0
+      AUTH_ENABLED: "true"
+      # The web app's server-side proxy is the only caller with this key.
+      API_KEYS: ${FRONTEND_SERVICE_KEY:?set FRONTEND_SERVICE_KEY}:analyst
+      AUTO_MIGRATE: "false"
+      # Dataset: tpcds (default; TPC-DS retail warehouse, no table prefix) or
+      # default (the small dg_* demo schema: set DATASET=default DATASET_TABLE_PREFIX=dg_).
+      SEMANTIC_LAYER_PATH: /code/semantic/${DATASET:-tpcds}.yaml
+      TABLE_PREFIX: ${DATASET_TABLE_PREFIX-}
+      SEMANTIC_STRICT: "true"
+      ALLOW_DETERMINISTIC_FALLBACK: "false"
+      LOG_FORMAT: json
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3000}
     depends_on:
       db:
         condition: service_healthy
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8001
-
-  # Explicitly privileged developer utility; it is not part of the API runtime.
-  seed:
-    build:
-      context: ./backend
-    environment:
-      DATABASE_URL: postgresql+psycopg2://datagenie:datagenie@db:5432/datagenie
-    depends_on:
-      db:
+      redis:
         condition: service_healthy
-    command: python -m scripts.seed_db
-    profiles: ["tools"]
+      migrate:
+        condition: service_completed_successfully
+      model-pull:
+        condition: service_completed_successfully
 
   frontend:
     build:
@@ -49,9 +128,31 @@ services:
     ports:
       - "3000:3000"
     environment:
-      NEXT_PUBLIC_API_BASE: http://localhost:8001
+      DATA_GENIE_API_URL: http://backend:8001
+      DATA_GENIE_AUTH_MODE: ${DATA_GENIE_AUTH_MODE:-api_key}
+      DATA_GENIE_API_KEY: ${FRONTEND_SERVICE_KEY:?set FRONTEND_SERVICE_KEY}
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+
+  # Developer utility: creates and fills the dg_* demo tables as the owner role.
+  seed:
+    build:
+      context: ./backend
+      target: tools
+    environment:
+      DATABASE_URL: postgresql+psycopg2://datagenie:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/datagenie
+      SEMANTIC_LAYER_PATH: /code/semantic/${DATASET:-tpcds}.yaml
+      TABLE_PREFIX: ${DATASET_TABLE_PREFIX-}
+      TPCDS_SCALE: ${TPCDS_SCALE:-1}
+    # Loads the dataset (TPC-DS scale 1: ~19.5M rows, ~2.8 GB, a few minutes; or the
+    # dg_* demo data), then re-applies column grants, which re-creating tables drops.
+    command: ["sh", "-c", "if [ \"$${SEMANTIC_LAYER_PATH##*/}\" = tpcds.yaml ]; then python -m scripts.load_tpcds --replace --sf \"$$TPCDS_SCALE\" --database-url \"$$DATABASE_URL\"; else python -m scripts.seed_db; fi && python -m scripts.grants --apply --database-url \"$$DATABASE_URL\""]
+    depends_on:
+      db:
+        condition: service_healthy
+    profiles: ["tools"]
 
 volumes:
   pgdata:
+  ollama:
