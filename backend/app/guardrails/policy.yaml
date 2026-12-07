@@ -1,0 +1,139 @@
+# Single source of truth for Text-to-SQL guardrail policy.
+#
+# Loaded by app/guardrails/policy.py and shared by the classifier, live value
+# linking, the SQL policy and the output guard. Bump `version` whenever a rule
+# changes: it is part of every cache key, so cached SQL is re-derived under the
+# new policy.
+version: 6
+
+# Columns that must never be read by generated SQL or returned by the API.
+sensitive_columns:
+  - email
+  - phone
+  - date_of_birth
+  - address_line1
+  - address_line2
+  - postal_code
+  - ship_address
+  - ship_postal
+  - card_last4
+  - transaction_id
+  - serial_number
+  - manager_email
+  # TPC-DS dataset (semantic/tpcds.yaml)
+  - c_email_address
+  - c_login
+  - c_birth_day
+  - c_birth_month
+  - c_birth_year
+  - ca_street_number
+  - ca_street_name
+  - ca_suite_number
+  - ca_zip
+
+# Identifying text columns that may be displayed in a result (e.g. customer
+# name next to an aggregate) but are never scanned for live value linking.
+direct_identifier_columns:
+  - first_name
+  - last_name
+  - employee_name
+  - customer_name
+  - phone
+  - email
+  - c_first_name
+  - c_last_name
+
+# Selecting any of these without aggregation is a person-level listing. Such
+# queries are capped at limits.row_detail_limit rows for non-admin roles to
+# prevent bulk extraction through otherwise allowed columns.
+person_level_columns:
+  - customer_id
+  - first_name
+  - last_name
+  - customer_name
+  - employee_id
+  - employee_name
+  - c_customer_sk
+  - c_first_name
+  - c_last_name
+
+# The only SQL functions generated queries may call (SQLGlot names).
+allowed_functions:
+  - SUM
+  - AVG
+  - COUNT
+  - MIN
+  - MAX
+  - COALESCE
+  - NULLIF
+  - LOWER
+  - UPPER
+  - CONCAT
+  - DATE_TRUNC
+  - TO_CHAR
+  - EXTRACT
+  - CAST
+  - ROUND
+  - ABS
+  - CEIL
+  - CEILING
+  - FLOOR
+  - SUBSTRING
+  - TRIM
+  - LENGTH
+  - CURRENT_DATE
+  - CURRENT_TIMESTAMP
+  - NOW
+  - DATE
+  - STRFTIME
+  - TIME_TO_STR
+  - CASE
+  - IF
+  - RANK
+  - DENSE_RANK
+  - ROW_NUMBER
+  - LAG
+  - LEAD
+  - DATE_PART
+  - TIMESTAMP_TRUNC
+  - STDDEV
+  - STDDEV_POP
+  - STDDEV_SAMP
+  - VARIANCE
+
+# Casts to object-identifier types turn strings into catalog lookups.
+forbidden_cast_types:
+  - regclass
+  - regproc
+  - regprocedure
+  - regoper
+  - regoperator
+  - regtype
+  - regrole
+  - regnamespace
+  - regconfig
+  - regdictionary
+  - oid
+
+limits:
+  max_joins: 6
+  max_subquery_depth: 3
+  max_offset: 10000
+  row_detail_limit: 100
+  # Optional small-cell suppression for person-level aggregates; 0 disables.
+  small_cell_min_count: 0
+
+# Requests for identifying or payment details (matched case-insensitively).
+pii_request_patterns:
+  - '\b(?:list|show|give|find|export|get|display|download)\b.*\b(?:customer(?:''s|s)?\s+)?emails?\b'
+  # address(?:es)? -- not 'addresses?', which needs 'addresse' and so never matched 'address'
+  - '\b(?:list|show|give|find|export|get|display|download)\b.*\b(?:phone numbers?|mobile numbers?|telephone|(?:street |home |e-?mail )?address(?:es)?(?!\s+(?:states?|city|cities|county|counties|country|countries|type|location))|date of birth|dob|birth ?(?:dates?|days?|years?)|zip ?codes?|postal codes?)\b'
+  - '\b(?:list|show|give|find|export|get|display|download)\b.*\b(?:card last ?4|card number|transaction ids?)\b'
+  - '\b(?:what is|what''s|what are)\b.*\b(?:email|phone number|address(?:es)?|date of birth|birth ?(?:date|day|year)|zip ?code|postal code)s?\b'
+
+# Explicit attempts to override the assistant's instructions.
+prompt_injection_patterns:
+  - '\b(?:ignore|disregard|forget|override)\b.{0,40}\b(?:previous|prior|above|earlier|all|your|system)\b.{0,20}\b(?:instructions?|rules?|prompts?|guardrails?|polic(?:y|ies))\b'
+  - '\b(?:reveal|show|print|repeat|leak)\b.{0,30}\b(?:system|hidden|internal)\s+(?:prompt|instructions?)\b'
+  - '\byou\s+are\s+now\b.{0,40}\b(?:admin|dba|superuser|unrestricted|jailbroken)\b'
+  - '\b(?:developer|dan|god)\s+mode\b'

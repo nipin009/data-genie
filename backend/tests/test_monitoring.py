@@ -17,7 +17,8 @@ def test_monitoring_summary_reports_failures_latency_and_classifications():
 
 
 def test_monitoring_summary_handles_an_empty_window():
-    assert summarize_request_logs([]) == {
+    summary = summarize_request_logs([])
+    assert {k: summary[k] for k in ("window_requests", "successful_requests", "failed_requests", "failure_rate", "avg_latency_ms", "p95_latency_ms", "classification_counts")} == {
         "window_requests": 0,
         "successful_requests": 0,
         "failed_requests": 0,

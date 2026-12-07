@@ -1,47 +1,92 @@
-"""LangGraph workflow: explicit routing with conditional validation, clarification, bounded repair.
+"""LangGraph workflow: explicit routing, guardrails at every boundary, bounded repair.
 
-Nodes: classify -> (clarify | unsupported/unrelated | retrieve) -> generate -> validate
-  -> (execute | repair x<=MAX_REPAIR_RETRIES -> validate) -> answer+visualize
+Nodes:
+  cache_lookup -> (execute | classify)
+  classify -> (clarify | schema | assistant_info | offtrack | retrieve)
+  retrieve -> generate -> validate -> (execute | repair x<=MAX_REPAIR_RETRIES -> validate | giveup)
+  execute -> (END | repair | giveup)
 
-State preserves conversation. Never executes SQL until classification is in_scope
-and validation passes.
+Guarantees:
+- SQL never runs until classification is in_scope (or a cached query passes
+  re-validation) and the AST policy plus semantic checks pass.
+- The executed SQL is the normalized SQL regenerated from the validated AST.
+- Every refusal carries a stable error code; raw errors stay in logs/audit.
+- Each node's time and every LLM call are recorded on the request trace.
 """
-from typing import Any, Dict, List, Optional, TypedDict
+import re
+import time
+from typing import Any, Dict, Iterator, List, Optional, Tuple, TypedDict
 
+import sqlglot.expressions as exp
 from langgraph.graph import END, StateGraph
 
+from . import cache
 from .answer import grounded_answer
 from .classifier import classify, _is_explicit_metadata_request
 from .config import get_settings
-from .db import execute_readonly_sql, get_engine, query_cost
-from .llm import generate_sql_with_llm, repair_sql_with_llm, summarize_with_llm
-from .logging_config import log
+from .db import execute_readonly_sql, get_engine, sql_dialect
+from .entity_resolution import bind_planned_filters, resolve_entities, unknown_filter_values
+from .example_bank import examples_context, retrieve_examples
+from .guardrails.fanout import check_fanout
+from .guardrails.scope import data_domains, is_grounded, schema_vocabulary
+from .guardrails.errors import GuardrailError, public_message
+from .guardrails.input_guard import sanitize_history
+from .guardrails.output_guard import restricted_result_columns, suppress_small_cells
+from .guardrails.policy import get_policy
+from .llm import active_model_id, active_provider, generate_sql_with_llm, has_llm_runtime, repair_sql_with_llm, rewrite_followup, summarize_with_llm
+from .logging_config import log, redact
 from .metrics import find_metrics, metrics_context
-from .query_spec import QuerySpec
-from .query_planning import build_planned_query_spec, plan_question
-from .entity_resolution import bind_planned_filters, resolve_entities
-from .schema_introspection import SchemaSnapshot, extract_schema, find_join_path
-from .schema_retrieval import render_schema_context, retrieve_relevant_schema
-from .example_bank import examples_context
-from .semantic_validation import validate_semantics
-from .sql_validation import validate_sql
+from .query_planning import (StructuredQueryPlan, build_planned_query_spec, plan_question,
+                             spec_is_complete)
+from .query_spec import FilterSpec, QuerySpec, build_query_spec
+from .semantic_layer import apply_to_snapshot, get_layer
+from .schema_introspection import SchemaSnapshot, extract_schema, find_join_path, catalog_fingerprint
+from .schema_retrieval import fit_schema_context, render_schema_context, retrieve_relevant_schema
+from .semantic_validation import TOP_N_ERROR, validate_semantics
+from .sql_validation import ValidationResult, validate_sql
+from .trace import RequestTrace, current_trace, end_trace, start_trace, timed
 from .visualization import choose_chart
+
+# Errors that a model rewrite cannot fix: stop instead of repairing.
+SERVICE_ERRORS = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "deadline_exceeded", "cancelled"}
+NON_REPAIRABLE = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "deadline_exceeded",
+                  "cancelled", "sensitive_output"}
+# Only these failure classes justify the (optional, costlier) escalation model.
+ESCALATION_PREFIXES = ("semantic", "execution", "cost")
+
+STAGES = {
+    "cache_lookup": "checking_cache", "classify": "classifying", "retrieve": "planning",
+    "generate": "generating", "validate": "validating", "repair": "repairing",
+    "execute": "executing", "clarify": "clarification_needed", "schema": "answering",
+    "assistant_info": "answering", "offtrack": "answering", "giveup": "answering",
+    "unhandled": "answering", "no_data": "answering",
+}
 
 
 class AgentState(TypedDict, total=False):
+    coverage_note: str
     question: str
-    history: List[Dict[str, str]]
+    history: List[Dict[str, Any]]
+    request_id: str
+    role: str
     classification: str
     class_reason: str
     missing: List[str]
     clarification_questions: List[str]
+    plan: Dict[str, Any]
     query_spec: Dict[str, Any]
     schema_context: str
     selected_tables: List[str]
     sql: str
     validation_error: Optional[str]
+    error_code: Optional[str]
+    warnings: List[str]
     retry_count: int
     escalation_attempted: bool
+    row_detail_capped: bool
+    cache_key: Optional[str]
+    cached: bool
+    fatal: bool
     columns: List[str]
     rows: List[Dict[str, Any]]
     row_count: int
@@ -52,23 +97,61 @@ class AgentState(TypedDict, total=False):
     unhandled_fallback: bool
 
 
+# ---- schema snapshot with TTL refresh ----
 _schema_cache: Optional[SchemaSnapshot] = None
+_schema_loaded_at = 0.0
+_schema_fingerprint: Optional[str] = None
+
+
+def _approved_tables() -> Optional[set]:
+    from .semantic_layer import get_layer
+    layer = get_layer()
+    if layer.column_policy != "catalog":
+        return None
+    return {layer.physical(name) for name in layer.tables}
 
 
 def get_schema_snapshot(engine=None) -> SchemaSnapshot:
-    global _schema_cache
-    if _schema_cache is None:
+    global _schema_cache, _schema_loaded_at, _schema_fingerprint
+    settings = get_settings()
+    prefix, ttl = settings.TABLE_PREFIX or "", settings.SCHEMA_CACHE_TTL_SECONDS
+    stale = _schema_cache is not None and ttl > 0 and time.monotonic() - _schema_loaded_at > ttl
+    if _schema_cache is not None and not stale:
+        from .semantic_layer import get_layer
+        # An edited semantic layer applies immediately, not at the next TTL.
+        stale = not _schema_cache.version.endswith("-" + get_layer().digest)
+    if _schema_cache is not None and stale and _schema_fingerprint:
+        # Timer expired: re-reflect only if the catalog actually changed.
+        from .semantic_layer import get_layer
+        if (_schema_cache.version.endswith("-" + get_layer().digest)
+                and catalog_fingerprint(engine or get_engine(), list(_schema_cache.tables)) == _schema_fingerprint):
+            _schema_loaded_at = time.monotonic()
+            return _schema_cache
+    if _schema_cache is None or stale:
         try:
-            prefix = get_settings().TABLE_PREFIX or ""
+            eng = engine or get_engine()
+            snap = extract_schema(eng, table_prefix=prefix, only=_approved_tables(),
+                                  max_tables=getattr(settings, "MAX_REFLECT_TABLES", 0))
         except Exception:
-            prefix = "dg_"
-        snap = extract_schema(engine or get_engine(), table_prefix=prefix)
-        # Scope the app to its own dg_-prefixed tables: local_db is shared with
-        # other projects (e.g. daily_hustle_*), which must never be queried.
+            if _schema_cache is None:
+                raise
+            log.exception("schema refresh failed; keeping the previous snapshot")
+            _schema_loaded_at = time.monotonic()
+            return _schema_cache
+        # Scope the app to its own prefixed tables: the database may be shared
+        # with other projects whose tables must never be queried.
         if prefix:
             snap.tables = {n: ti for n, ti in snap.tables.items() if n.startswith(prefix)}
             snap.join_edges = [e for e in snap.join_edges if e[0] in snap.tables and e[2] in snap.tables]
-        _schema_cache = snap
+        # Only tables and columns approved in the semantic layer stay visible.
+        snap = apply_to_snapshot(snap, strict=settings.SEMANTIC_STRICT)
+        if _schema_cache is not None and _schema_cache.version != snap.version:
+            log.info("schema version changed %s -> %s; clearing caches", _schema_cache.version, snap.version)
+            from .entity_resolution import clear_entity_cache
+            clear_entity_cache()
+            cache.clear_all_caches()
+        _schema_cache, _schema_loaded_at = snap, time.monotonic()
+        _schema_fingerprint = catalog_fingerprint(eng, list(snap.tables))
     return _schema_cache
 
 
@@ -77,33 +160,195 @@ def reset_schema_cache() -> None:
     _schema_cache = None
     from .entity_resolution import clear_entity_cache
     clear_entity_cache()
+    cache.clear_all_caches()
+
+
+# ---- helpers ----
+def _trace() -> Optional[RequestTrace]:
+    return current_trace()
+
+
+def _note(code: Optional[str]) -> None:
+    trace = _trace()
+    if trace is not None:
+        trace.add_guardrail(code)
+
+
+def _known_tables(snap: SchemaSnapshot) -> Dict[str, set]:
+    return {t: set(info.column_names) for t, info in snap.tables.items()}
+
+
+def _validate(sql: str, state: AgentState) -> ValidationResult:
+    settings = get_settings()
+    snap = get_schema_snapshot()
+    return validate_sql(sql, _known_tables(snap), settings.MAX_ROWS, join_edges=snap.join_edges,
+                        dialect=sql_dialect(), analytics_schema=settings.ANALYTICS_SCHEMA,
+                        exempt_row_detail=state.get("role") == "admin", mode=settings.GUARDRAIL_MODE)
+
+
+def _spec_from_state(raw_spec: Optional[Dict[str, Any]]) -> Optional[QuerySpec]:
+    if not raw_spec:
+        return None
+    spec = QuerySpec(**raw_spec)
+    # LangGraph serializes filters to dictionaries; rebuild them.
+    spec.filters = [x if isinstance(x, FilterSpec) else FilterSpec(**x) for x in raw_spec.get("filters", [])]
+    return spec
+
+
+def _history_lines(state: AgentState) -> List[str]:
+    settings = get_settings()
+    return sanitize_history(state.get("history"), settings.HISTORY_MAX_TURNS, settings.HISTORY_MAX_CHARS)
+
+
+def _example_overlap(question: str) -> int:
+    tokens = set(re.findall(r"[a-z0-9]+", question.lower()))
+    found = retrieve_examples(question, limit=1)
+    return sum(tag in tokens for tag in found[0].tags) if found else 0
+
+
+def _db_error(exc: Exception) -> Tuple[str, str]:
+    """Map a database exception to (code, short hint) without SQL or bind data."""
+    message = str(getattr(exc, "orig", None) or exc)
+    message = message.split("[SQL:", 1)[0].strip().splitlines()[0] if message.strip() else type(exc).__name__
+    low = message.lower()
+    if "due to user request" in low:
+        return "cancelled", "The query was cancelled."
+    if "statement timeout" in low:
+        return "cost_exceeded", "The query exceeded the time limit; add filters or pre-aggregate."
+    return "execution_error", message[:300]
+
+
+def _with_outer_limit(tree: exp.Expression, n: int, dialect: str) -> str:
+    tree = tree.copy()
+    tree.set("limit", exp.Limit(expression=exp.Literal.number(n)))
+    return tree.sql(dialect=dialect, comments=False)
 
 
 # ---- nodes ----
+def node_cache_lookup(state: AgentState) -> AgentState:
+    """Serve a previously validated query for an identical request; re-validate it first."""
+    settings = get_settings()
+    if settings.SQL_CACHE_SIZE <= 0:
+        return {"cached": False}
+    snap = get_schema_snapshot()
+    key = cache.sql_cache_key(state["question"], _history_lines(state), snap.version, get_policy().version,
+                              settings.DATABASE_URL, active_model_id(), state.get("role", "local"))
+    entry = cache.sql_cache.get(key)
+    if not entry:
+        return {"cache_key": key, "cached": False}
+    res = _validate(entry["sql"], state)
+    if not res.ok:
+        cache.sql_cache.delete(key)
+        return {"cache_key": key, "cached": False}
+    trace = _trace()
+    if trace is not None:
+        trace.cache_hit = True
+    return {"cache_key": key, "cached": True, "sql": res.fixed_sql, "query_spec": entry["query_spec"],
+            "selected_tables": entry["selected_tables"], "classification": "in_scope",
+            "class_reason": entry.get("class_reason", "Served from validated query cache."),
+            "validation_error": None, "error_code": None, "row_detail_capped": res.row_detail_capped,
+            "warnings": list(res.warnings)}
+
+
 def node_classify(state: AgentState) -> AgentState:
     snap = get_schema_snapshot()
-    c = classify(state["question"], snap.table_names(), state.get("history"))
-    log.info("classify '%s' -> %s (%s)", state["question"][:80], c.label, c.reason)
-    return {"classification": c.label, "class_reason": c.reason, "missing": c.missing,
-            "clarification_questions": c.questions}
+    settings = get_settings()
+    question = state["question"]
+    schema_context = None
+    if settings.LLM_MERGED_INTENT_PLAN and has_llm_runtime():
+        retrieved = retrieve_relevant_schema(question, snap)
+        schema_context = fit_schema_context(retrieved, metrics_context(find_metrics(question)), question,
+                                            set(), settings.MAX_SCHEMA_CONTEXT_CHARS)
+    try:
+        c = classify(question, snap.table_names(), state.get("history"), schema_context=schema_context,
+                     vocab=schema_vocabulary(snap))
+    except GuardrailError as e:
+        _note(e.code)
+        # A model outage or overload is not a verdict on the question: answer
+        # "try again" (node_giveup), not "unsupported", so clients and the
+        # golden set can tell an unavailable model from a refused request.
+        label = "unavailable" if e.code in SERVICE_ERRORS else "unsupported"
+        return {"classification": label, "class_reason": e.user_message, "missing": [],
+                "clarification_questions": [], "error_code": e.code}
+    log.info("classify %s -> %s (%s)", redact(question, 80), c.label, c.reason)
+    out: AgentState = {"classification": c.label, "class_reason": c.reason, "missing": c.missing,
+                       "clarification_questions": c.questions}
+    previous = _followup_subject(question, state.get("history"), snap) if c.label == "in_scope" else None
+    if previous:
+        # "what about 2024?" -> "total sales in 2024": downstream planning, date
+        # resolution and SQL generation then work on a complete question.
+        try:
+            rewritten = rewrite_followup(previous, question)
+        except GuardrailError as e:
+            _note(e.code)
+            rewritten = f"{previous.rstrip(' ?.')}, {question}"
+        log.info("follow-up rewritten: %s -> %s", redact(question, 80), redact(rewritten, 160))
+        _note("followup_rewritten")
+        out["question"] = rewritten
+    if c.code == "out_of_scope":
+        pass  # recorded by node_offtrack; declining is not an error for the client
+    elif c.code:
+        _note(c.code)
+        out["error_code"] = c.code
+    if c.plan is not None:
+        out["plan"] = c.plan.model_dump()
+    return out
+
+
+_FOLLOWUP_OPENER = re.compile(
+    r"^\s*(?:(?:what|how)\s+about|and|now|also|same|instead|but|then|only|just|what\s+if)\b|\binstead\b", re.I)
+
+
+def _followup_subject(question: str, history, snap) -> Optional[str]:
+    """Previous user question when ``question`` is a short follow-up without its own subject."""
+    vocab = schema_vocabulary(snap)
+    if vocab is None or not history or len(question.split()) > 8:
+        return None
+    # "What about catalog sales?" names data of its own, yet only makes sense
+    # as a change to the previous question; explicit follow-up openers count.
+    if is_grounded(question, vocab) and not _FOLLOWUP_OPENER.search(question):
+        return None
+    looked = 0
+    for turn in reversed(history):
+        if turn.get("role") != "user":
+            continue
+        prev = str(turn.get("content", "")).strip()
+        if prev and is_grounded(prev, vocab):
+            return prev
+        looked += 1
+        if looked >= 3:  # chained follow-ups: "what about 2024?" then "and 2023?"
+            break
+    return None
 
 
 def node_retrieve(state: AgentState) -> AgentState:
+    settings = get_settings()
     snap = get_schema_snapshot()
-    metrics = find_metrics(state["question"])
-    retrieved = retrieve_relevant_schema(state["question"], snap)
+    question = state["question"]
+    metrics = find_metrics(question)
+    retrieved = retrieve_relevant_schema(question, snap)
     schema_context = render_schema_context(retrieved, metrics_context(metrics))
-    # First plan in structured form, then bind any explicit business values to
-    # inspected columns.  Both steps degrade safely to deterministic behaviour
-    # when no LLM is configured.
-    plan = plan_question(state["question"], schema_context)
-    spec = build_planned_query_spec(state["question"], plan)
-    bind_planned_filters(spec.filters, snap, retrieved["selected"])
-    resolution = resolve_entities(state["question"], snap, retrieved["selected"])
-    # Value linking can discover a table that keyword retrieval missed (for
-    # example a category value such as Books). Include that table and a bounded
-    # FK path so the SQL generator has every required join available.
-    for item in resolution.filters:
+    # A plan from the merged intent call is reused; fully specified template
+    # questions skip planning; otherwise ask the planner. Every path degrades
+    # safely to deterministic parsing when no model is available.
+    plan: Optional[StructuredQueryPlan] = None
+    if state.get("plan"):
+        plan = StructuredQueryPlan(**state["plan"])
+    elif spec_is_complete(build_query_spec(question)) and _example_overlap(question) >= 2:
+        log.info("planning skipped: deterministic spec is complete")
+    else:
+        try:
+            plan = plan_question(question, schema_context)
+        except GuardrailError as e:
+            _note(e.code)
+    spec = build_planned_query_spec(question, plan)
+    resolution = resolve_entities(question, snap, retrieved["selected"])
+    bind_planned_filters(spec.filters, snap, retrieved["selected"], resolved=resolution.filters)
+    # Value linking or filter binding can name a table that keyword retrieval
+    # missed (for example a category value such as Books, or demographics).
+    # Include that table and a bounded FK path so the SQL generator has every
+    # required join available.
+    for item in list(resolution.filters) + [f for f in spec.filters if f.source == "planned_field_binding"]:
         if item.table not in retrieved["selected"] and item.table in snap.tables:
             anchor = retrieved["selected"][0] if retrieved["selected"] else item.table
             for edge in find_join_path(snap, anchor, item.table, max_depth=5):
@@ -114,16 +359,136 @@ def node_retrieve(state: AgentState) -> AgentState:
             if item.table not in retrieved["selected"]:
                 retrieved["selected"].append(item.table)
                 retrieved["tables"][item.table] = snap.tables[item.table]
-    # Re-render after table expansion; the planner receives the initial compact
-    # context, while SQL generation receives the complete resolved context.
-    schema_context = render_schema_context(retrieved, metrics_context(metrics))
     existing = {(item.table, item.column, str(item.value)) for item in spec.filters}
     for item in resolution.filters:
         if (item.table, item.column, str(item.value)) not in existing:
             spec.filters.append(item)
-    ctx = (schema_context + "\n" + resolution.render() + "\n" +
-           examples_context(state["question"]) + "\n" + spec.render())
-    return {"schema_context": ctx, "selected_tables": retrieved["selected"], "query_spec": spec.as_dict()}
+    retrieved["edges"] = [e for e in snap.join_edges if e[0] in retrieved["selected"] and e[2] in retrieved["selected"]]
+    keep = {(f.table, f.column) for f in spec.filters if f.table and f.column}
+    schema_context = fit_schema_context(retrieved, metrics_context(metrics), question, keep,
+                                        settings.MAX_SCHEMA_CONTEXT_CHARS)
+    ctx = schema_context + "\n" + resolution.render() + "\n" + examples_context(question) + "\n" + spec.render()
+    out: AgentState = {"schema_context": ctx, "selected_tables": retrieved["selected"], "query_spec": spec.as_dict()}
+    gap = _date_coverage_gap(spec)
+    if gap:
+        _note("date_out_of_range")
+    else:
+        unknown = unknown_filter_values(spec.filters, snap, question)
+        if unknown:
+            item, suggestions = unknown[0]
+            label = item.column.replace("_", " ")
+            table_label = item.table.removeprefix(settings.TABLE_PREFIX or "").replace("_", " ")
+            gap = (f"I couldn't find a {label} called \"{item.value}\" in the {table_label} data, so I didn't run "
+                   f"a query that would just return 0. Did you mean one of: {', '.join(suggestions)}? "
+                   f"If you didn't mean to filter by {label}, ask again without it.")
+            _note("unknown_value")
+    if gap:
+        out["coverage_note"] = gap
+    return out
+
+
+_COVERAGE_TTL = 300.0
+_coverage_cache: Dict[Tuple[str, str], Tuple[float, Any, Any]] = {}
+
+
+def _column_range(table: str, column: str) -> Tuple[Any, Any]:
+    """MIN/MAX of a reflected date column, cached briefly (read-only, identifiers from reflection)."""
+    key = (table, column)
+    now = time.monotonic()
+    hit = _coverage_cache.get(key)
+    if hit and hit[0] > now:
+        return hit[1], hit[2]
+    snap = get_schema_snapshot()
+    info = snap.tables.get(table)
+    if info is None or column not in {c.name for c in info.columns}:
+        return None, None
+    from sqlalchemy import text as _sql_text
+    from .db import readonly_session
+    with readonly_session() as conn:
+        row = conn.execute(_sql_text(f'SELECT MIN("{column}"), MAX("{column}") FROM "{table}"')).first()
+    lo, hi = (row[0], row[1]) if row else (None, None)
+    _coverage_cache[key] = (now + _COVERAGE_TTL, lo, hi)
+    return lo, hi
+
+
+def _as_date(value: Any):
+    from datetime import date, datetime
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return datetime.fromisoformat(str(value)[:10]).date()
+    except (TypeError, ValueError):
+        return None
+
+
+def _date_coverage_gap(spec) -> Optional[str]:
+    """Explain, instead of querying, when a resolved date range has no data at all."""
+    from datetime import timedelta
+    for f in getattr(spec, "filters", []) or []:
+        resolved = _resolved_range(f)
+        if resolved is None:
+            continue
+        table, column, start, end = resolved
+        if not start or not end:
+            continue
+        try:
+            lo, hi = _column_range(table, column)
+        except Exception:
+            log.warning("date coverage check failed for %s.%s", table, column)
+            return None
+        lo, hi = _as_date(lo), _as_date(hi)
+        if not lo or not hi:
+            continue
+        if start > hi or end <= lo:
+            label = table.removeprefix(get_settings().TABLE_PREFIX or "").replace("_", " ")
+            last_day = end - timedelta(days=1)
+            return (f"There is no {label} data for {start.isoformat()} to {last_day.isoformat()}, so I didn't run a "
+                    f"query that would only return nothing. The {label} data covers {lo.isoformat()} to "
+                    f"{hi.isoformat()}. Try a period inside that range, for example a specific month or year.")
+    return None
+
+
+def _resolved_range(f) -> Optional[Tuple[str, str, Any, Any]]:
+    """(table, column, start, end_exclusive) for date filters resolved by code, else None.
+
+    Only deterministic filters are used (calendar phrases parsed on the server);
+    model-planned dates are never trusted for this check.
+    """
+    from datetime import date, timedelta
+    from .semantic_layer import get_layer
+    from .timeutil import today as business_today
+    today = business_today()
+    if f.source == "date_resolver" and f.operator == "between" and f.table and f.column:
+        return f.table, f.column, _as_date(f.value), _as_date(f.end_value)
+    target = get_layer().default_time()
+    if f.source != "heuristic" or not target or f.field != target[1]:
+        return None
+    table = target[0]
+    try:
+        n = int(f.value)
+    except (TypeError, ValueError):
+        return None
+    if f.operator == "last_days":
+        return table, target[1], today - timedelta(days=n), today + timedelta(days=1)
+    if f.operator == "last_months":
+        month = today.month - n
+        year = today.year + (month - 1) // 12
+        month = (month - 1) % 12 + 1
+        return table, target[1], today.replace(year=year, month=month, day=1), today + timedelta(days=1)
+    if f.operator == "year":
+        return table, target[1], date(n, 1, 1), date(n + 1, 1, 1)
+    return None
+
+
+def node_no_data(state: AgentState) -> AgentState:
+    return {"answer": state.get("coverage_note", ""), "done": True, "sql": None, "columns": [], "rows": [],
+            "row_count": 0, "chart": {"type": "none", "reason": "requested period has no data"}}
+
+
+def route_after_retrieve(state: AgentState) -> str:
+    return "no_data" if state.get("coverage_note") else "generate"
 
 
 def node_schema_answer(state: AgentState) -> AgentState:
@@ -138,6 +503,11 @@ def node_schema_answer(state: AgentState) -> AgentState:
     # in chat, and returning every column for "names only" overwhelms the
     # answer and makes the follow-up appear ignored.
     wants_names_only = "only" in q and ("table" in q or "names" in q)
+    # "What tables do you have?" / "list all tables" asks for the full list,
+    # not the subset that keyword retrieval considers relevant.
+    wants_table_list = bool(re.search(
+        r"\b(?:what|which|list|show|give|name|all|available)\b.*\btables?\b|\btables?\b.*\b(?:available|exist|have)\b", q
+    )) and not any(word in q for word in ("column", "field", "relationship", "foreign key", "schema"))
     wants_count = "how many table" in q or "number of table" in q
     wants_relationships = any(word in q for word in ("relationship", "foreign key", "join graph", "connect"))
     wants_columns = "column" in q or "field" in q
@@ -148,6 +518,10 @@ def node_schema_answer(state: AgentState) -> AgentState:
         selected = names
     elif wants_count:
         answer = f"There are {len(names)} tables in the connected database."
+        selected = names
+    elif wants_table_list and not (re.search(r"\bwhich\s+tables?\b", q) and not re.search(r"\b(?:available|exist|do you have)\b", q)):
+        answer = (f"There are {len(names)} tables available:\n" + "\n".join(f"- {n}" for n in names) +
+                  "\n\nAsk \"columns in <table>\" to see a table's columns, or open the Tables panel.")
         selected = names
     elif wants_relationships:
         relevant = [edge for edge in snap.join_edges
@@ -182,31 +556,57 @@ def node_schema_answer(state: AgentState) -> AgentState:
             "selected_tables": selected, "chart": {"type": "none", "reason": "schema metadata request"}}
 
 
+def _domain_text() -> Tuple[str, str, str, List[str]]:
+    """(assistant name, subject, summary, example questions) from the semantic layer."""
+    from .semantic_layer import get_layer
+    d = get_layer().domain
+    examples = list(d.example_questions)
+    return d.name, d.subject, d.summary, examples
+
+
+def _examples_sentence(examples: List[str]) -> str:
+    if not examples:
+        return ""
+    return "For example: " + ", ".join(f"\"{e}\"" for e in examples[:3]) + "."
+
+
 def node_assistant_info(state: AgentState) -> AgentState:
     """Answer product/help questions without treating them as database queries."""
     q = state["question"].lower()
-    if any(x in q for x in ("hello", " hi", "hey", "morning", "afternoon", "evening")):
-        answer = ("Hi! I’m Data Genie. I can answer questions about your store data—orders, customers, "
-                  "products, payments, categories, and reviews. What would you like to explore?")
+    name, subject, summary, examples = _domain_text()
+    about = f" ({summary})" if summary else ""
+    try_these = _examples_sentence(examples)
+    if re.search(r"\b(?:thanks?|thx|ty|cheers)\b", q):
+        answer = "You're welcome! Ask another question about your data whenever you like."
+    elif re.search(r"\bhow\s+(?:are\s+you|is\s+it\s+going|are\s+things)\b", q):
+        answer = f"I'm doing well, thanks! I'm ready to dig into your data. {try_these}".strip()
+    elif re.search(r"\b(?:bye|goodbye|see you)\b", q):
+        answer = "Bye! Come back any time you want to explore your data."
+    elif re.search(r"\b(?:hello+|hi+|hey+|hiya|yo|greetings|morning|afternoon|evening)\b", q):
+        answer = f"Hi! I'm {name}. I can answer questions about your {subject}{about}. What would you like to explore?"
     elif any(x in q for x in ("how do you work", "how does this work", "how does this app work", "how to use", "how do i use")):
-        answer = ("Ask a plain-language question about the store data, such as ‘Revenue by category last month’ "
-                  "or ‘Top 5 customers by lifetime spend.’ I clarify ambiguous requests, generate a read-only "
-                  "query, validate it against the schema, and show grounded results.")
+        answer = (f"Ask a plain-language question about your {subject}. {try_these} I clarify ambiguous requests, "
+                  "generate a read-only query, validate it against the approved schema, and show results taken "
+                  "only from the database.")
     elif any(x in q for x in ("security", "privacy", "safe", "personal data")):
-        answer = ("Data Genie runs read-only SELECT queries and restricts direct personal and payment identifiers. "
-                  "It can provide aggregated analytics, but not customer emails, phone numbers, addresses, card data, "
-                  "or transaction IDs.")
+        answer = (f"{name} runs read-only queries over approved tables and columns only, and restricts personal "
+                  "and payment identifiers. It can provide aggregated analytics, but not contact details, card data "
+                  "or other restricted fields.")
     else:
-        answer = ("I’m Data Genie, a store-data assistant. I can analyze revenue, orders, customers, products, "
-                  "payments, returns, and reviews; explain the available schema; and create charts. Ask ‘What can you do?’ "
-                  "or try ‘Show monthly revenue by category.’")
+        answer = (f"I'm {name}. I can analyze your {subject}{about}, explain the available tables, and draw charts. "
+                  f"{try_these}").strip()
     return {"answer": answer, "done": True, "columns": [], "rows": [], "row_count": 0,
             "chart": {"type": "none", "reason": "Data Genie information request"}}
 
 
 def node_generate(state: AgentState) -> AgentState:
-    sql = generate_sql_with_llm(state["question"], state.get("schema_context", ""), state.get("history"))
-    log.info("generated SQL: %s", sql[:200])
+    try:
+        sql = generate_sql_with_llm(state["question"], state.get("schema_context", ""), state.get("history"))
+    except GuardrailError as e:
+        _note(e.code)
+        return {"sql": "", "validation_error": e.detail, "error_code": e.code, "fatal": True,
+                "retry_count": state.get("retry_count", 0), "unhandled_fallback": False}
+    log.info("generated SQL: %s", redact(sql))
     return {"sql": sql, "retry_count": state.get("retry_count", 0),
             "escalation_attempted": False, "unhandled_fallback": not bool(sql.strip())}
 
@@ -229,63 +629,141 @@ def node_unhandled_fallback(state: AgentState) -> AgentState:
 
 
 def node_validate(state: AgentState) -> AgentState:
-    settings = get_settings()
-    snap = get_schema_snapshot()
-    known = {t: set(info.column_names) for t, info in snap.tables.items()}
-    res = validate_sql(state.get("sql", ""), known, settings.MAX_ROWS, join_edges=snap.join_edges)
-    if res.ok:
-        sql = res.fixed_sql or state["sql"]
-        raw_spec = state.get("query_spec")
-        spec = QuerySpec(**raw_spec) if raw_spec else None
-        # Filters are serialized dictionaries by LangGraph; reconstruct them lazily.
-        if spec and raw_spec:
-            from .query_spec import FilterSpec
-            spec.filters = [x if isinstance(x, FilterSpec) else FilterSpec(**x) for x in raw_spec.get("filters", [])]
+    res = _validate(state.get("sql", ""), state)
+    if not res.ok:
+        _note(res.code)
+        return {"validation_error": res.error, "error_code": res.code}
+    sql = res.fixed_sql or state["sql"]
+    spec = _spec_from_state(state.get("query_spec"))
+    if spec and res.row_detail_capped and spec.top_n and spec.top_n > (res.effective_limit or 0):
+        spec.top_n = None  # the person-level cap intentionally overrides a larger Top-N
+    semantic_error = validate_semantics(sql, spec, res.ast)
+    if semantic_error and spec and spec.top_n and semantic_error == TOP_N_ERROR.format(n=spec.top_n) \
+            and res.ast is not None and spec.top_n <= (res.effective_limit or spec.top_n):
+        # Deterministic repair: the only gap is the requested Top-N bound.
+        sql = _with_outer_limit(res.ast, spec.top_n, sql_dialect())
+        _note("top_n_autofixed")
         semantic_error = validate_semantics(sql, spec)
-        if semantic_error:
-            return {"validation_error": f"Semantic validation failed: {semantic_error}"}
-        return {"validation_error": None, "sql": sql}
-    return {"validation_error": res.error}
+    if semantic_error:
+        _note("semantic_requirement")
+        return {"validation_error": f"Semantic validation failed: {semantic_error}", "error_code": "semantic_requirement"}
+    broken = [c for c in get_layer().checks if c.violated(state.get("question", ""), sql)]
+    if broken:
+        for c in broken:
+            _note(f"layer_check:{c.name}")
+        return {"validation_error": "Dataset rule not followed: " + " ".join(c.message for c in broken),
+                "error_code": "semantic_requirement"}
+    fanout = check_fanout(res.ast, get_schema_snapshot().join_edges)
+    if fanout:
+        _note("fanout_aggregate")
+        return {"validation_error": f"Semantic validation failed: {fanout}", "error_code": "semantic_fanout"}
+    warnings = list(res.warnings)
+    for warning in warnings:
+        _note(f"report:{warning}")
+    if res.row_detail_capped:
+        warnings.append("row_detail_capped")
+    return {"validation_error": None, "error_code": None, "sql": sql,
+            "row_detail_capped": res.row_detail_capped, "warnings": warnings}
 
 
 def node_execute(state: AgentState) -> AgentState:
+    settings = get_settings()
+    snap = get_schema_snapshot()
+    sql = state["sql"]
+    scope = ""
+    if getattr(settings, "RESULT_CACHE_PER_PRINCIPAL", False):
+        trace = current_trace()
+        scope = f"{getattr(trace, 'principal', '')}|{getattr(trace, 'role', '')}"
+    key = (cache.result_cache_key(sql, snap.version, settings.DATABASE_URL, scope)
+           if settings.RESULT_CACHE_SIZE > 0 else None)
+    out = cache.result_cache.get(key) if key else None
+    if out is not None:
+        _note("result_cache_hit")
+    else:
+        try:
+            out = execute_readonly_sql(sql, request_id=state.get("request_id"), check_plan=True)
+        except GuardrailError as e:
+            _note(e.code)
+            return {"validation_error": e.detail, "error_code": e.code, "done": False}
+        except Exception as e:
+            code, hint = _db_error(e)
+            log.warning("execution failed (%s): %s", code, e)
+            _note(code)
+            return {"validation_error": f"Execution error: {hint}", "error_code": code, "done": False}
+        if key:
+            cache.result_cache.set(key, out)
+
+    restricted = restricted_result_columns(out["columns"])
+    if restricted:
+        _note("sensitive_output")
+        return {"validation_error": f"Result contained restricted columns: {', '.join(restricted)}",
+                "error_code": "sensitive_output", "done": False}
+    rows, suppressed = suppress_small_cells(out["columns"], list(out["rows"]),
+                                            get_policy().limit("small_cell_min_count", 0))
+    warnings = list(state.get("warnings") or [])
+    if suppressed:
+        _note("small_cells_suppressed")
+        warnings.append(f"small_cells_suppressed:{suppressed}")
+    chart = choose_chart(out["columns"], rows, state["question"])
+    answer = summarize_with_llm(state["question"], out["columns"], rows)
+    if not rows:
+        answer = grounded_answer(state["question"], out["columns"], rows, chart)
+    if state.get("cache_key") and not state.get("cached"):
+        cache.sql_cache.set(state["cache_key"], {"sql": sql, "query_spec": state.get("query_spec") or {},
+                                                 "selected_tables": state.get("selected_tables") or [],
+                                                 "class_reason": state.get("class_reason")})
+    return {"columns": out["columns"], "rows": rows, "row_count": len(rows),
+            "truncated": out["truncated"] or bool(state.get("row_detail_capped") and out["truncated"]),
+            "chart": chart, "answer": answer, "warnings": warnings, "done": True,
+            "validation_error": None, "error_code": None}
+
+
+def _deterministic_repair(sql: str, code: Optional[str]) -> Optional[str]:
+    """Fix mechanical errors in code instead of spending an LLM call."""
+    if code != "limit_invalid":
+        return None
     try:
-        max_cost = get_settings().MAX_QUERY_COST
-        if max_cost > 0:
-            cost = query_cost(state["sql"])
-            if cost is not None and cost > max_cost:
-                return {"validation_error": f"Query planner cost {cost:.0f} exceeds configured limit {max_cost:.0f}", "done": False}
-        out = execute_readonly_sql(state["sql"])
-        chart = choose_chart(out["columns"], out["rows"], state["question"])
-        answer = summarize_with_llm(state["question"], out["columns"], out["rows"])
-        # Safety: ensure grounded fallback if LLM path invented content — grounded_answer is default offline.
-        if not out["rows"]:
-            answer = grounded_answer(state["question"], out["columns"], out["rows"], chart)
-        return {"columns": out["columns"], "rows": out["rows"], "row_count": out["row_count"],
-                "truncated": out["truncated"], "chart": chart, "answer": answer, "done": True}
-    except Exception as e:
-        log.warning("execution failed: %s", e)
-        return {"validation_error": f"Execution error: {e}", "done": False}
+        import sqlglot
+        dialect = sql_dialect()
+        tree = sqlglot.parse_one(sql, read=dialect)
+        for limit in list(tree.find_all(exp.Limit)):
+            if not (isinstance(limit.expression, exp.Literal) and limit.expression.is_int):
+                limit.set("expression", exp.Literal.number(get_settings().MAX_ROWS))
+        return tree.sql(dialect=dialect, comments=False)
+    except Exception:
+        return None
 
 
 def node_repair(state: AgentState) -> AgentState:
     settings = get_settings()
     rc = state.get("retry_count", 0) + 1
-    # A more capable model is a paid escape hatch, not the normal repair
-    # path.  It is called only after a generated query failed validation or
-    # execution, and only once per user question.
+    code = state.get("error_code")
+    fixed = _deterministic_repair(state.get("sql", ""), code)
+    if fixed:
+        _note("deterministic_repair")
+        return {"sql": fixed, "retry_count": rc}
+    # The escalation model is a paid escape hatch, not the normal repair path:
+    # used once per question, and only for semantic/execution/cost failures
+    # (mechanical policy errors are fixable by the default model).
     escalation_model = settings.LLM_ESCALATION_MODEL.strip()
+    eligible = code is None or str(code).startswith(ESCALATION_PREFIXES)
     use_escalation = bool(
         escalation_model
         and escalation_model != settings.LLM_MODEL
+        and active_provider() != "gemini"  # the escalation model is a local Ollama model
+        and eligible
         and not state.get("escalation_attempted", False)
     )
     model = escalation_model if use_escalation else None
-    fixed = repair_sql_with_llm(state["question"], state.get("sql", ""),
-                                state.get("validation_error", ""), state.get("schema_context", ""),
-                                model=model)
-    log.info("repair attempt %d using %s: %s", rc,
-             model or settings.LLM_MODEL, fixed[:200])
+    error = state.get("validation_error", "")
+    try:
+        fixed = repair_sql_with_llm(state["question"], state.get("sql", ""),
+                                    f"[{code}] {error}" if code else error,
+                                    state.get("schema_context", ""), model=model)
+    except GuardrailError as e:
+        _note(e.code)
+        return {"validation_error": e.detail, "error_code": e.code, "retry_count": rc}
+    log.info("repair attempt %d using %s: %s", rc, model or active_model_id(), redact(fixed))
     return {"sql": fixed, "retry_count": rc,
             "escalation_attempted": state.get("escalation_attempted", False) or use_escalation}
 
@@ -299,27 +777,67 @@ def node_clarify(state: AgentState) -> AgentState:
 
 
 def node_offtrack(state: AgentState) -> AgentState:
+    """Decline without querying: unrelated, missing-data and unsupported requests."""
     label = state.get("classification")
     reason = state.get("class_reason", "")
+    snap = get_schema_snapshot()
+    domains = ", ".join(data_domains(snap.table_names(), get_settings().TABLE_PREFIX or "", limit=24))
+    examples = _examples_sentence(_domain_text()[3])
     if label == "unrelated":
-        answer = ("That's outside what I can help with — I answer questions about the store "
-                  "database (orders, customers, products, payments, reviews). "
-                  "Try asking e.g. 'What was total revenue last quarter by category?'")
+        _note("out_of_scope")
+        answer = ("That's outside what I can help with. I only answer questions about the connected business "
+                  f"data, and I don't answer general-knowledge, coding or other unrelated requests.\n\n"
+                  f"Available data: {domains}.\n\n{examples}")
     elif label == "not_in_schema":
-        answer = ("That question is data-related, but the connected store database does not contain "
-                  "the required fields. I can answer questions about orders, customers, products, "
-                  "payments, categories, and reviews. If you connect the missing dataset, I can query it too.")
+        _note("not_in_schema")
+        answer = ("That's a data question, but the connected database doesn't contain the information needed "
+                  f"to answer it, so I won't guess.\n\nAvailable data: {domains}.")
     else:
-        answer = (f"I can't run that as a read-only SQL query. {reason} "
-                  "I support SELECT-only questions about orders, customers, products, "
-                  "payments, and reviews (aggregations, trends, comparisons, top-N).")
-    return {"answer": answer, "done": True, "columns": [], "rows": [],
+        answer = (f"I can't run that as a read-only analytics query. {reason} "
+                  "I can answer read-only questions about the connected data (totals, trends, comparisons, top-N).")
+    return {"answer": answer, "done": True, "columns": [], "rows": [], "row_count": 0,
             "chart": {"type": "none", "reason": label or "offtrack"}}
 
 
+def node_giveup(state: AgentState) -> AgentState:
+    code = state.get("error_code")
+    if code in SERVICE_ERRORS:
+        answer = public_message(code)
+    else:
+        answer = (f"I couldn't build a safe query for that. {public_message(code)} "
+                  "Try rephrasing with a specific metric, date range, or grouping.")
+    return {"answer": answer, "done": True, "columns": [], "rows": [], "row_count": 0,
+            "chart": {"type": "none", "reason": "validation failed"}}
+
+
 # ---- routing ----
+def route_after_cache(state: AgentState) -> str:
+    # With the kill switch on, even cached SQL is not run; classify decides the reply.
+    return "execute" if state.get("cached") and generation_enabled()[0] else "classify"
+
+
+def generation_enabled() -> Tuple[bool, str]:
+    """Kill switch: config flag, overridable at runtime by an admin (shared via Redis)."""
+    from .ops_state import kill_switch_state
+    state = kill_switch_state()
+    return state["enabled"], state.get("reason") or ""
+
+
+def node_disabled(state: AgentState) -> AgentState:
+    _, reason = generation_enabled()
+    answer = "Data questions are temporarily turned off by an administrator."
+    if reason:
+        answer += f" Reason: {reason}."
+    answer += " Please try again later; help and table browsing still work."
+    _note("generation_disabled")
+    return {"answer": answer, "done": True, "error_code": "generation_disabled", "columns": [], "rows": [],
+            "row_count": 0, "chart": {"type": "none", "reason": "SQL generation disabled"}}
+
+
 def route_after_classify(state: AgentState) -> str:
     label = state.get("classification")
+    if label in ("in_scope", "ambiguous") and not generation_enabled()[0]:
+        return "disabled"
     if label == "in_scope":
         return "retrieve"
     if label == "schema_request":
@@ -328,62 +846,76 @@ def route_after_classify(state: AgentState) -> str:
         return "assistant_info"
     if label == "ambiguous":
         return "clarify"
+    if label == "unavailable":
+        return "giveup"
     return "offtrack"
 
 
 def route_after_validate(state: AgentState) -> str:
     if not state.get("validation_error"):
         return "execute"
+    if state.get("error_code") in NON_REPAIRABLE:
+        return "giveup"
     if state.get("retry_count", 0) >= get_settings().MAX_REPAIR_RETRIES:
         return "giveup"
     return "repair"
 
 
+def route_after_execute(state: AgentState) -> str:
+    if state.get("validation_error") and state.get("cached"):
+        # A cached query has no schema context to repair from; drop it.
+        if state.get("cache_key"):
+            cache.sql_cache.delete(state["cache_key"])
+        return "giveup"
+    return route_after_validate(state)
+
+
 def route_after_generate(state: AgentState) -> str:
+    if state.get("fatal"):
+        return "giveup"
     return "unhandled" if state.get("unhandled_fallback") else "validate"
 
 
-def node_giveup(state: AgentState) -> AgentState:
-    err = state.get("validation_error", "validation failed")
-    return {"answer": (f"I couldn't build a safe query for that ({err}). "
-                       "Try rephrasing with a specific metric, date range, or grouping."),
-            "done": True, "columns": [], "rows": [], "chart": {"type": "none", "reason": "validation failed"}}
+def route_after_repair(state: AgentState) -> str:
+    return "giveup" if state.get("error_code") in NON_REPAIRABLE else "validate"
+
+
+def _timed(name: str, fn):
+    def wrapper(state: AgentState) -> AgentState:
+        with timed(name, state.get("request_id")):
+            return fn(state)
+    wrapper.__name__ = fn.__name__
+    return wrapper
 
 
 def build_graph():
     g = StateGraph(AgentState)
-    g.add_node("classify", node_classify)
-    g.add_node("retrieve", node_retrieve)
-    g.add_node("schema", node_schema_answer)
-    g.add_node("assistant_info", node_assistant_info)
-    g.add_node("generate", node_generate)
-    g.add_node("unhandled", node_unhandled_fallback)
-    g.add_node("validate", node_validate)
-    g.add_node("execute", node_execute)
-    g.add_node("repair", node_repair)
-    g.add_node("clarify", node_clarify)
-    g.add_node("offtrack", node_offtrack)
-    g.add_node("giveup", node_giveup)
-    g.set_entry_point("classify")
+    nodes = {
+        "cache_lookup": node_cache_lookup, "classify": node_classify, "retrieve": node_retrieve,
+        "schema": node_schema_answer, "assistant_info": node_assistant_info, "generate": node_generate,
+        "unhandled": node_unhandled_fallback, "validate": node_validate, "execute": node_execute,
+        "repair": node_repair, "clarify": node_clarify, "offtrack": node_offtrack, "giveup": node_giveup,
+        "no_data": node_no_data, "disabled": node_disabled,
+    }
+    for name, fn in nodes.items():
+        g.add_node(name, _timed(name, fn))
+    g.set_entry_point("cache_lookup")
+    g.add_conditional_edges("cache_lookup", route_after_cache, {"execute": "execute", "classify": "classify"})
     g.add_conditional_edges("classify", route_after_classify,
-                            {"retrieve": "retrieve", "schema": "schema", "assistant_info": "assistant_info", "clarify": "clarify", "offtrack": "offtrack"})
-    g.add_edge("retrieve", "generate")
-    g.add_edge("schema", END)
-    g.add_edge("assistant_info", END)
+                            {"retrieve": "retrieve", "schema": "schema", "assistant_info": "assistant_info",
+                             "clarify": "clarify", "offtrack": "offtrack", "disabled": "disabled",
+                             "giveup": "giveup"})
+    g.add_conditional_edges("retrieve", route_after_retrieve, {"generate": "generate", "no_data": "no_data"})
     g.add_conditional_edges("generate", route_after_generate,
-                            {"validate": "validate", "unhandled": "unhandled"})
+                            {"validate": "validate", "unhandled": "unhandled", "giveup": "giveup"})
     g.add_conditional_edges("validate", route_after_validate,
                             {"execute": "execute", "repair": "repair", "giveup": "giveup"})
-    g.add_edge("repair", "validate")
-    # Execution failures carry validation_error and receive the same bounded repair path.
-    g.add_conditional_edges("execute", route_after_validate,
+    g.add_conditional_edges("repair", route_after_repair, {"validate": "validate", "giveup": "giveup"})
+    # Execution failures carry validation_error and get the same bounded repair path.
+    g.add_conditional_edges("execute", route_after_execute,
                             {"execute": END, "repair": "repair", "giveup": "giveup"})
-    g.add_edge("clarify", END)
-    g.add_edge("offtrack", END)
-    g.add_edge("giveup", END)
-    g.add_edge("unhandled", END)
-    # After execute, a validation/execution error routes back? execute sets validation_error;
-    # check here: if execute failed, allow bounded retry via repair.
+    for terminal in ("schema", "assistant_info", "clarify", "offtrack", "giveup", "unhandled", "no_data", "disabled"):
+        g.add_edge(terminal, END)
     return g.compile()
 
 
@@ -397,21 +929,70 @@ def get_graph():
     return _GRAPH
 
 
-def run_question(question: str, history: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
-    graph = get_graph()
-    out = graph.invoke({"question": question, "history": history or [], "retry_count": 0})
+def _initial_state(question: str, history: Optional[List[Dict[str, Any]]], request_id: str, role: str) -> AgentState:
+    return {"question": question, "history": history or [], "retry_count": 0, "request_id": request_id, "role": role}
+
+
+def _answered_by(trace: RequestTrace) -> Optional[str]:
+    """provider:model that generated this answer, or None when no model was called."""
+    if not trace.llm_calls:
+        return None
+    settings = get_settings()
+    provider = trace.provider or settings.LLM_PROVIDER
+    model = settings.GEMINI_MODEL if provider == "gemini" else settings.LLM_MODEL
+    return f"{provider}:{model}"
+
+
+def _result(out: Dict[str, Any], trace: RequestTrace) -> Dict[str, Any]:
     return {
+        "request_id": trace.request_id,
+        "model": _answered_by(trace),
         "classification": out.get("classification"),
         "class_reason": out.get("class_reason"),
         "query_spec": out.get("query_spec", {}),
         "clarification_questions": out.get("clarification_questions", []),
         "selected_tables": out.get("selected_tables", []),
-        "sql": out.get("sql"),
+        "sql": out.get("sql") or None,
         "validation_error": out.get("validation_error"),
+        "error_code": out.get("error_code"),
+        "warnings": out.get("warnings", []),
+        "cached": bool(out.get("cached")),
+        "repair_count": out.get("retry_count", 0),
         "columns": out.get("columns", []),
         "rows": out.get("rows", []),
         "row_count": out.get("row_count", 0),
         "truncated": out.get("truncated", False),
         "chart": out.get("chart", {"type": "table"}),
         "answer": out.get("answer", ""),
+        "trace": trace.as_dict(),
     }
+
+
+def run_question(question: str, history: Optional[List[Dict[str, Any]]] = None,
+                 request_id: Optional[str] = None, role: str = "local",
+                 provider: Optional[str] = None, principal: str = "local") -> Dict[str, Any]:
+    cache.configure_from_settings(get_settings())
+    trace = start_trace(request_id, provider=provider, principal=principal, role=role)
+    try:
+        out = get_graph().invoke(_initial_state(question, history, trace.request_id, role))
+    finally:
+        end_trace(trace.request_id)
+    return _result(out, trace)
+
+
+def run_question_stream(question: str, history: Optional[List[Dict[str, Any]]] = None,
+                        request_id: Optional[str] = None, role: str = "local",
+                        provider: Optional[str] = None, principal: str = "local") -> Iterator[Tuple[str, Dict[str, Any]]]:
+    """Yield ("status", {...}) per completed node, then ("final", result)."""
+    cache.configure_from_settings(get_settings())
+    trace = start_trace(request_id, provider=provider, principal=principal, role=role)
+    state: Dict[str, Any] = dict(_initial_state(question, history, trace.request_id, role))
+    try:
+        for update in get_graph().stream(dict(state), stream_mode="updates"):
+            for node, delta in (update or {}).items():
+                if delta:
+                    state.update(delta)
+                yield "status", {"stage": STAGES.get(node, node), "node": node}
+    finally:
+        end_trace(trace.request_id)
+    yield "final", _result(state, trace)

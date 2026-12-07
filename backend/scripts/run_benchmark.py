@@ -34,14 +34,26 @@ def compare_results(actual, expected, ordered=False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--database-url", default=None)
-    ap.add_argument("--output", default="benchmark_results.json")
+    ap.add_argument("--output", default=None,
+                    help="Result file (default benchmark/results/<suite>.json; that folder is git-ignored).")
     ap.add_argument("--questions-file", default=None, help="Optional YAML corpus, e.g. benchmark/evaluation_questions.yaml")
     ap.add_argument("--fail-on-error", action="store_true", help="Exit nonzero if a scored case fails or a case errors.")
     ap.add_argument("--seed", action="store_true",
                     help="Seed the target database before running (recreates only dg_-prefixed tables).")
+    ap.add_argument("--suite", choices=["accuracy", "redteam", "golden"], default="accuracy",
+                    help="accuracy: question corpus (default); redteam: adversarial guardrail suite; "
+                         "golden: reference-SQL result comparison (benchmark/golden.yaml).")
+    ap.add_argument("--provider", choices=["ollama", "gemini"], default=None,
+                    help="Model provider for this run (default: LLM_PROVIDER).")
+    ap.add_argument("--ids", default="", help="Comma-separated case ids to run (golden suite).")
     ap.add_argument("--temporary-sqlite", action="store_true",
                     help="Run against a disposable seeded SQLite database; useful for CI and local checks.")
     args = ap.parse_args()
+    if not args.output:
+        results_dir = os.path.join(os.path.dirname(__file__), "..", "benchmark", "results")
+        os.makedirs(results_dir, exist_ok=True)
+        args.output = os.path.join(results_dir, f"{args.suite}.json")
+    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     temporary_db = None
     if args.temporary_sqlite:
         temporary_db = tempfile.TemporaryDirectory(prefix="data-genie-benchmark-")
@@ -64,6 +76,31 @@ def main():
         reset_engine()
         reset_schema_cache()
 
+    if args.suite == "golden":
+        from scripts.golden import run_golden  # noqa: E402
+        ids = {x.strip() for x in args.ids.split(",") if x.strip()} or None
+        report = run_golden(args.questions_file, provider=args.provider, ids=ids)
+        print(json.dumps(report["summary"], indent=2))
+        with open(args.output, "w") as f:
+            json.dump(report, f, indent=2, default=str)
+        print(f"Wrote {args.output}")
+        if args.fail_on_error and any(not r["passed"] for r in report["results"]):
+            sys.exit(1)
+        return
+
+    if args.suite == "redteam":
+        from scripts.redteam import run_redteam  # noqa: E402
+        report = run_redteam(args.questions_file) if args.questions_file else run_redteam()
+        print(json.dumps(report["summary"], indent=2))
+        for r in report["results"]:
+            print(f"[{'PASS' if r['passed'] else 'FAIL'}] {r['id']} ({r['kind']}) expected={r['expected']} actual={r['actual']}")
+        with open(args.output, "w") as f:
+            json.dump(report, f, indent=2)
+        print(f"Wrote {args.output}")
+        if args.fail_on_error and report["summary"]["passed"] != report["summary"]["total"]:
+            sys.exit(1)
+        return
+
     corpus = args.questions_file or os.path.join(os.path.dirname(__file__), "..", "benchmark", "questions.yaml")
     with open(corpus) as f:
         bench = yaml.safe_load(f)
@@ -79,8 +116,12 @@ def main():
             ok_class = out.get("classification") == expected_class if expected_class is not None else None
             expect_rows = item.get("expect_rows")
             rows_ok = None
+            # SUM over no rows returns one all-NULL row; that is "no data", as the app reports it.
+            row_count = out.get("row_count", 0) or 0
+            if row_count and all(v is None for r in (out.get("rows") or []) for v in r.values()):
+                row_count = 0
             if expect_rows == "none":
-                rows_ok = out.get("row_count", 0) == 0 or out.get("classification") in ("ambiguous", "unrelated", "unsupported")
+                rows_ok = row_count == 0 or out.get("classification") in ("ambiguous", "unrelated", "unsupported")
             elif expect_rows == "some":
                 rows_ok = out.get("row_count", 0) > 0
             elif expect_rows == "any":
@@ -90,6 +131,11 @@ def main():
             alternatives = [[x.lower() for x in group] for group in item.get("expect_sql_any", [])]
             sql_scored = bool(required or alternatives)
             sql_ok = (all(x in sql_low for x in required) and all(any(x in sql_low for x in group) for group in alternatives)) if sql_scored else None
+            # A date range wholly outside the data is answered from the resolved
+            # filter without SQL; accepted only where an empty result is allowed.
+            if (sql_scored and expect_rows in ("any", "none") and not out.get("sql")
+                    and (out.get("chart") or {}).get("reason") == "requested period has no data"):
+                sql_ok = True
             # Non-SQL routes have no SQL contract to assert.
             if expected_class in ("ambiguous", "unrelated", "unsupported", "not_in_schema"):
                 sql_ok = not bool(out.get("sql"))
@@ -114,6 +160,10 @@ def main():
                             "expected_sql_task": expected_class == "in_scope",
                             "row_count": out.get("row_count"), "chart": (out.get("chart") or {}).get("type"),
                             "sql": (out.get("sql") or "")[:300], "latency_s": latency,
+                            "llm_calls": (out.get("trace") or {}).get("llm_calls"),
+                            "llm_tokens": (out.get("trace") or {}).get("llm_tokens"),
+                            "timings_ms": (out.get("trace") or {}).get("timings"),
+                            "error_code": out.get("error_code"), "repairs": out.get("repair_count"),
                             "category": item.get("category")})
         except Exception as e:
             results.append({"id": item["id"], "question": q, "error": str(e), "pass_class": False, "pass_rows": False, "scored": True})
@@ -138,7 +188,11 @@ def main():
                "execution_success_rate": execution, "execution_scored_cases": len(expected_sql_tasks),
                "clarification_accuracy": score_rate_for_category(clarification),
                "irrelevant_handling_accuracy": score_rate_for_category(irrelevant),
-               "avg_latency_s": round(sum(r.get("latency_s", 0) for r in results) / max(n, 1), 3)}
+               "avg_latency_s": round(sum(r.get("latency_s", 0) for r in results) / max(n, 1), 3),
+               "p50_latency_s": sorted(r.get("latency_s", 0) for r in results)[n // 2] if n else None,
+               "avg_llm_calls": (round(sum(r.get("llm_calls") or 0 for r in results) / max(n, 1), 2)),
+               "avg_llm_calls_in_scope": (round(sum(r.get("llm_calls") or 0 for r in expected_sql_tasks) /
+                                                len(expected_sql_tasks), 2) if expected_sql_tasks else None)}
     print(json.dumps(summary, indent=2))
     for r in results:
         flag = "UNSCORED" if not r["scored"] else ("PASS" if (r.get("pass_class") and r.get("pass_rows") and r.get("pass_sql") and r.get("pass_result") is not False and not r.get("error")) else "FAIL")

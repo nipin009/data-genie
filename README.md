@@ -1,6 +1,6 @@
 # Data Genie — Production Text-to-SQL
 
-Chat-based Text-to-SQL over the local Postgres database **`local_db`**: 23 commerce and operations tables with the `dg_` prefix, including orders, customers, products, payments, inventory, suppliers, campaigns, support tickets, and subscriptions. FastAPI + LangGraph + local Ollama models + SQLAlchemy + SQLGlot backend; Next.js + TypeScript + Tailwind + Recharts frontend. The app scopes itself to `dg_*` tables; other tables in `local_db` (e.g. `daily_hustle_*`) are never queried.
+Chat-based Text-to-SQL over a large retail data warehouse: **TPC-DS** (scale 1: 24 tables, 425 columns, ~19.5M rows, 2.8 GB) in a local Postgres database **`tpcds`**. Ask in plain English; the app plans, writes, validates and runs read-only SQL, then answers with a table and chart. FastAPI + LangGraph + SQLAlchemy + SQLGlot backend with Gemini or local Ollama models; Next.js + TypeScript + Tailwind + Recharts frontend. A small `dg_*` demo schema (`semantic/default.yaml`) remains as the offline test fixture.
 
 ## Architecture
 
@@ -23,71 +23,179 @@ User → Next.js chat UI → POST /api/chat ─┐
 - **Observability and quality loop**: structured logging, persistent request audit records, per-answer 👍/👎 feedback, and an admin metrics summary (request count, failure rate, latency, workflow classifications, and feedback score).
 - **Data freshness**: a read-only freshness endpoint reports the most recent timestamp in each approved analytics table, so downstream dashboards can show whether source data is current.
 
-## Quickstart (Postgres local_db, no Docker)
+## Quickstart (local Postgres, no Docker)
 
-Prereqs: Python 3.11+, Node 18+, local Postgres running with a `local_db` database (this machine: Homebrew Postgres, socket auth as `nipinmishra`).
+Prereqs: Python 3.12 (3.9+ works locally; CI and the image use 3.12), Node 20, local Postgres (this machine: Homebrew Postgres 16, socket auth). A Gemini API key (`GOOGLE_API_KEY`, free tier works) or Ollama.
 
 ```bash
 # 1. Backend
 cd backend
-python3.11 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt   # runtime + test tools (requirements.txt is the image's runtime set)
 cp ../.env.example ../.env
-ollama pull qwen2.5-coder:7b # one-time local model download
-export DATABASE_URL="postgresql+psycopg2://nipinmishra@/local_db?host=/tmp" TABLE_PREFIX="dg_"
-python -m scripts.seed_db --rows-scale 1.0   # (re)creates dg_* tables in local_db (leaves other tables alone)
+createdb -h /tmp tpcds
+python -m scripts.load_tpcds --sf 1 --database-url "postgresql://$USER@/tpcds?host=/tmp"   # ~1 min, see "Dataset"
+# in ../.env: DATABASE_URL=...tpcds, TABLE_PREFIX=, SEMANTIC_LAYER_PATH=backend/semantic/tpcds.yaml,
+#             LLM_PROVIDER=gemini, GOOGLE_API_KEY=..., GEMINI_REQUESTS_PER_MINUTE=14 (free tier)
+python -m scripts.migrate                    # Data Genie's own tables (chat memory, audit)
 uvicorn app.main:app --reload --port 8001
 
 # 2. Frontend (new terminal)
 cd frontend
 npm install
-echo "NEXT_PUBLIC_API_BASE=http://localhost:8001" > .env.local
-npm run dev   # http://localhost:3000
+npm run dev   # http://localhost:3000; /api/* is proxied to DATA_GENIE_API_URL (default http://127.0.0.1:8001)
 ```
 
-The local runtime uses the free `qwen2.5-coder:7b` Ollama model by default. Run `ollama serve` if Ollama is not already running. The deterministic fallback is intentionally limited to supported demo templates; it declines unsupported requests rather than substituting a plausible query. Keep it disabled in production.
+The browser only talks to the web app's own `/api/*` route, a server-side proxy. The API address and any service key are read on the server at request time and never appear in the bundle.
+
+With Gemini, no model runs on your machine. For a fully local setup use Ollama instead (`ollama pull qwen2.5:7b`, `LLM_PROVIDER=ollama`), which needs ~5 GB RAM while loaded. The deterministic fallback is intentionally limited to supported demo templates; it declines unsupported requests rather than substituting a plausible query. Keep it disabled in production.
+
+## Dataset: TPC-DS retail warehouse
+
+Data Genie runs on **TPC-DS**, the industry-standard decision-support benchmark
+(tpc.org). It models a US retailer selling through stores, a printed catalog and
+web sites, as a snowflake schema of 7 fact tables around 17 dimensions.
+
+At scale factor 1 that is:
+- **24 tables, 425 columns, ~19.5 million rows, 2.8 GB in Postgres**;
+- **106 foreign keys**, all checked against the data at load.
+
+The big tables are inventory (11.7M rows), store_sales (2.9M), customer
+demographics (1.9M), catalog_sales (1.4M) and web_sales (0.7M). Sales run
+from January 1998 to January 2003.
+
+```bash
+cd backend && pip install -r requirements-dev.txt     # includes duckdb (data generator)
+createdb -h /tmp tpcds
+python -m scripts.load_tpcds --sf 1 --database-url "postgresql://$USER@/tpcds?host=/tmp"   # ~1 min
+```
+
+Then point the app at it in `.env`:
+
+```
+DATABASE_URL=postgresql+psycopg2://<you>@/tpcds?host=/tmp
+TABLE_PREFIX=
+SEMANTIC_LAYER_PATH=backend/semantic/tpcds.yaml
+SEMANTIC_STRICT=true
+```
+
+What makes it realistic:
+- **Real-warehouse naming.** Columns like `ss_ext_sales_price` and
+  `cd_marital_status = 'M'`, and dates stored as keys into `date_dim`.
+- **Three sales channels.** "Revenue" with no channel named means combining
+  three fact tables.
+- **Returns joined back on two keys** (item and ticket/order number).
+- **Slowly-changing dimensions.** One product has several `i_item_sk`
+  versions.
+- **NULL foreign keys and NULL attributes.**
+
+`semantic/tpcds.yaml` is what turns this into answerable questions:
+- **What's visible.** 299 of the 425 columns, each with a business meaning.
+- **What's hidden.** Generator filler, placeholder IDs, street addresses and zip
+  codes, e-mails, birth dates and employee names.
+- **Metrics.** 9 governed metrics: revenue, profit and returns per channel.
+- **Guidance.** 13 SQL guidance notes: date keys, channel unions, return joins,
+  weekly inventory snapshots, NULL groups.
+- **A fixed "today".** `time.as_of: 2003-01-02`, so "last year" means 2002 for
+  this historical data.
+
+Larger scales work the same way (`--sf 10` is about 190M rows). The demo schema
+(`dg_*` tables, `semantic/default.yaml`, `scripts/seed_db.py`) is still used by
+the unit tests and CI.
+
+The evaluation sets for TPC-DS:
+- `benchmark/golden.yaml`: 58 cases with reference SQL;
+- `benchmark/redteam_tpcds.yaml`: 46 attacks.
+
+The runners pick each suite by the active layer. The demo schema's sets are
+`golden_demo.yaml` and `redteam.yaml`.
 
 ## Docker
 
 ```bash
-cp .env.example .env   # configure local Ollama model if you use a different one
-docker compose up --build
-# frontend http://localhost:3000, backend http://localhost:8001
-# seed (uses the privileged developer utility, never the API role):
-# docker compose run --rm seed
+# secrets (or set them in your secret store); generate each with: openssl rand -hex 24
+cat >> .env <<'ENV'
+POSTGRES_PASSWORD=...
+QUERY_DB_PASSWORD=...
+APP_DB_PASSWORD=...
+FRONTEND_SERVICE_KEY=...
+ENV
+docker compose up -d --build        # db, redis, ollama (+ model pull), migrate, api, web
+docker compose run --rm seed        # loads TPC-DS sf1 (~19.5M rows), then applies column grants
+# web: http://localhost:3000 (the only published port)
 ```
 
-Compose initializes the API with the restricted `datagenie_app` role. If you already have a `pgdata` volume, Postgres will not re-run initialization files; create/grant the role once without deleting data:
+The stack:
+- `db`: Postgres 16. Role passwords come from the environment
+  (`data/init/01_roles.sh`), and grants come from the semantic layer
+  (`04_grants.sql`). No host port is published.
+- `redis`: shared rate limits, caches, model budget, kill switch and metrics
+  across workers and replicas.
+- `ollama` + `model-pull`: the model service. It pulls `LLM_MODEL` (default
+  `qwen2.5:7b`); pin `OLLAMA_IMAGE` by digest in production.
+- `migrate`: applies migrations to Data Genie's own tables as the owner, then
+  exits. The API's app role has no DDL rights.
+- `backend`: gunicorn with uvicorn workers, non-root, with a health check. It
+  refuses to start if the model is missing (production).
+- `frontend`: a Next.js standalone server, non-root. Its proxy injects the
+  service key server-side (`DATA_GENIE_AUTH_MODE=api_key`).
+
+Overlays:
+- `docker-compose.dev.yml` publishes Postgres (5433) and the API (8001) on
+  localhost for development.
+- `docker-compose.sso.yml` adds sign-in for production. oauth2-proxy logs users
+  in with your OIDC provider (Okta, Entra ID, Google, Keycloak). The API
+  validates their tokens (`OIDC_*` settings), each user is their own principal,
+  and admins come from `OIDC_ADMIN_GROUPS`.
 
 ```bash
-docker compose exec -T db psql -U datagenie -d datagenie -f /docker-entrypoint-initdb.d/01_app_role.sql
-docker compose exec -T db psql -U datagenie -d datagenie -f /docker-entrypoint-initdb.d/03_memory.sql
+docker compose -f docker-compose.yml -f docker-compose.sso.yml up -d   # needs OIDC_* and PUBLIC_URL
 ```
 
-`docker-compose.yml` runs Postgres 16 + backend + frontend. `DATABASE_URL` inside compose points at the `db` service.
+Existing `pgdata` volumes from older versions keep their data. Run
+`docker compose up migrate` to bring Data Genie's tables up to date, then
+`docker compose run --rm seed` (or `python -m scripts.grants --apply`) to
+re-apply the column grants.
 
 ## API
 
 - `POST /api/chat` `{message, conversation_id?}` → full `ChatResponse` (classification, answer, sql, columns/rows, chart, clarification_questions…)
 - `POST /api/chat/stream` SSE events `status` → `final` (same payload)
 - `POST /api/clarify` `{conversation_id, answers}` → re-runs workflow with merged context
-- `GET /api/history/{id}`, `GET /api/schema`, `GET /healthz`
+- `GET /api/history/{id}`, `GET /api/schema`, `GET /healthz`, `GET /readyz` (model, database, migrations, kill switch, shared state)
+- `GET /api/models` → model providers the UI can switch between; `GET /api/domain` → the dataset description and example questions (from the semantic layer)
+- `GET /metrics` → Prometheus metrics (optional `METRICS_TOKEN`); alert rules in `deploy/prometheus/alerts.yml`
+- `GET|POST /api/admin/kill-switch` (admin) → turn SQL generation off/on at runtime with a reason; `GET /api/dashboard/admin-audit` (admin) → who accessed admin and audit endpoints
 - `GET /api/dashboard/sessions`, `GET /api/dashboard/logs`, `GET /api/dashboard/metrics` → persistent memory, request audit data, and operational monitoring shown in the admin dashboard
 - `POST /api/feedback` `{message_id, rating: "up"|"down", comment?}` → owner-scoped response-quality signal; a later rating replaces the earlier one
-- `GET /api/data-freshness` → latest observed business timestamp for each approved `dg_*` table
+- `GET /api/data-freshness` → latest observed business timestamp for each approved table
 - `POST /api/admin/mutations/preview` → admin-only proposal for one `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `ALTER TABLE`, or `DROP TABLE`; does not execute SQL
 - `POST /api/admin/mutations/confirm` → applies that exact short-lived proposal only after `confirmation: "APPLY"`
 
-## Tests & benchmark (local_db)
+## Tests, golden set, release gate
 
 ```bash
 cd backend
-export DATABASE_URL="postgresql+psycopg2://nipinmishra@/local_db?host=/tmp" TABLE_PREFIX="dg_"
-python -m pytest -q                                   # 34 tests, all offline-safe
-python -m scripts.run_benchmark --output benchmark_results.json
-# Fully self-contained local/CI benchmark (no running Postgres required):
-python -m scripts.run_benchmark --temporary-sqlite --output benchmark_results.json
+python -m pytest -q                                   # offline: uses the dg_* demo fixture, no database or model needed; REDIS_TEST_URL=redis://... adds the Redis tests
+ruff check .                                          # lint gate used in CI
+python -m scripts.run_benchmark --suite golden        # TPC-DS: 58 questions, results compared with reference SQL
+python -m scripts.run_benchmark --suite golden --provider gemini   # same set on another model
+python -m scripts.run_benchmark --suite redteam       # 46 adversarial cases on TPC-DS, must be 100%
+python -m scripts.release_gate                        # tests + red-team + golden thresholds; exit 0 = may ship
+python -m scripts.load_test --levels 1,2,4,8          # capacity (run the API with RATE_LIMIT_PER_MINUTE=0)
+# Fully self-contained smoke benchmark (no running Postgres required):
+python -m scripts.run_benchmark --temporary-sqlite
 ```
+
+Results go to `benchmark/results/` (git-ignored). The suite files follow the active semantic layer: `golden.yaml` / `redteam_tpcds.yaml` for TPC-DS, `golden_demo.yaml` / `redteam.yaml` for the demo schema. `benchmark/golden.yaml` is the release-gate set:
+- questions in eight strata: simple, join, time, ranking, multi-turn,
+  ambiguous, out of scope, permission denied;
+- answers compared by result with the reference SQL, where column names may
+  differ and numbers match to 2 decimals.
+
+Every reference answer was checked against the TPC-DS data (no ties at Top-N cut-offs). On the free Gemini tier a full run takes ~20 minutes because of the 15 requests/min limit. Extend it with real users' questions and
+with confirmed thumbs-down cases (`scripts/export_feedback_cases.py`, triaged
+weekly: see `docs/RUNBOOKS.md`).
 
 Benchmark `benchmark/questions.yaml` (18 questions): joins, aggregations, edge cases (empty result, failed payments, return rate), ambiguity (must clarify, no SQL), unsupported (DELETE, forecast), irrelevant (joke, capital). It reports classification, row behaviour, and a required-SQL contract; it is a regression suite, not a claim of universal natural-language accuracy.
 
@@ -97,14 +205,40 @@ For reviewed cases, add a read-only `reference_sql` to a benchmark question to c
 
 | Var | Default | Purpose |
 |---|---|---|
-| `DATABASE_URL` | `postgresql+psycopg2://nipinmishra@/local_db?host=/tmp` | local Postgres `local_db` (socket auth); TCP form `postgresql+psycopg2://USER:PASS@localhost:5432/local_db` also works |
-| `TABLE_PREFIX` | `dg_` | Physical table prefix; all tables/queries use it |
+| `DATABASE_URL` | `postgresql+psycopg2://nipinmishra@/local_db?host=/tmp` | Code default is the demo DB; set it to the `tpcds` database for the app (`postgresql+psycopg2://USER@/tpcds?host=/tmp`). TCP form `postgresql+psycopg2://USER:PASS@localhost:5432/tpcds` also works |
+| `TABLE_PREFIX` | `dg_` | Physical table prefix; empty for TPC-DS |
 | `LLM_PROVIDER` / `LLM_BASE_URL` | `ollama` / `http://127.0.0.1:11434` | Local free-model runtime |
-| `LLM_MODEL` | `qwen2.5-coder:7b` | Installed Ollama model used for planning and SQL |
+| `LLM_MODEL` | `qwen2.5:7b` | Installed Ollama model used for planning and SQL |
+| `LLM_SWITCHABLE` / `GOOGLE_API_KEY` / `GEMINI_MODEL` | true / — / `gemini-3.1-flash-lite` | Model picker in the UI: local Ollama or Gemini per question (`model` in `/api/chat`, options from `/api/models`). Gemini is offered once a key is set; with Gemini the question and schema context are sent to Google |
 | `LLM_ESCALATION_MODEL` | — | Optional one-time local repair model after a validation/execution failure |
 | `QUERY_TIMEOUT_MS` / `MAX_ROWS` / `MAX_REPAIR_RETRIES` | 15000 / 500 / 2 | Guardrails |
-| `MAX_QUERY_COST` / `LLM_SUMMARIZER` | 0 / false | Optional Postgres planner-cost cap / optional second LLM prose call |
+| `MAX_QUERY_COST` / `MAX_PLAN_ROWS` | 1000000 / 10000000 | Postgres EXPLAIN guards, checked in the same read-only transaction as execution (0 disables) |
+| `LLM_SUMMARIZER` | false | Optional LLM prose answer; rejected (grounded fallback) if it cites numbers not in the rows |
+| `APP_DATABASE_URL` / `MUTATION_DATABASE_URL` | = `DATABASE_URL` | Separate roles for chat memory/audit and admin mutations |
+| `ANALYTICS_SCHEMA` / `WORK_MEM` / `IDLE_IN_TRANSACTION_TIMEOUT_MS` | public / 64MB / 10000 | Pinned `search_path` and per-query session limits |
+| `GUARDRAIL_MODE` | enforce | `report` logs complexity-rule hits (cartesian joins, join count, nesting, person-level caps) without blocking; security rules always enforce |
+| `RATE_LIMIT_PER_MINUTE` / `LLM_MAX_CONCURRENCY` / `DB_MAX_CONCURRENT_QUERIES` | 20 / 2 / 8 | Per-principal rate limit and global concurrency bounds |
+| `LLM_MERGED_INTENT_PLAN` | false | One structured LLM call returns intent and query plan (timed out on qwen2.5:7b; benchmark before enabling) |
+| `LLM_KEEP_ALIVE` / `LLM_NUM_CTX` / `LLM_SQL_MAX_TOKENS` | 30m / 8192 / 512 | Ollama efficiency settings |
+| `SQL_CACHE_SIZE` / `RESULT_CACHE_TTL_SECONDS` / `SCHEMA_CACHE_TTL_SECONDS` | 1000 / 300 / 600 | Validated-SQL cache, result cache and schema refresh (0 disables) |
+| `MAX_SCHEMA_CONTEXT_CHARS` / `HISTORY_MAX_TURNS` | 6000 / 4 | Prompt size budgets |
+| `SEMANTIC_LAYER_PATH` / `SEMANTIC_STRICT` | `backend/semantic/default.yaml` / false | Per-deployment semantic layer (approved tables/columns, synonyms, metrics, examples); strict fails readiness on a layer/database mismatch (required in production). Use `backend/semantic/tpcds.yaml` for TPC-DS; the layer's name also picks the golden/red-team files |
+| `GEMINI_REQUESTS_PER_MINUTE` / `GEMINI_RATE_LIMIT_WAIT_SECONDS` | 0 (off) / 60 | Queue Gemini calls under a per-minute quota (free tier: set 14) instead of hitting HTTP 429; on a 429, wait Google's suggested delay once if it is at most this |
+| `BUSINESS_TIMEZONE` | layer `time.timezone` (UTC) | Zone for "last month"/"today", also set on each query session |
+| `LLM_TEMPERATURE` / `LLM_SEED` | 0 / 42 | Deterministic decoding |
+| `LLM_FALLBACK_MODEL` / `LLM_FALLBACK_BASE_URL` | — | Second model route tried when the primary fails or its breaker is open |
+| `LLM_BREAKER_FAILURES` / `LLM_BREAKER_COOLDOWN_SECONDS` | 3 / 30 | Per-route circuit breaker |
+| `REQUEST_DEADLINE_SECONDS` | 90 | Overall time budget per question across model calls (0 = off) |
+| `LOG_REDACT_TEXT` / `DATA_RETENTION_DAYS` | on in production / 90 | Questions and SQL logged as length+hash; `python -m scripts.purge_old_records` enforces retention |
 | `AUTH_ENABLED` / `API_KEYS` | false / — | Optional API-key RBAC; keys use `secret:analyst` or `secret:admin` |
+| `OIDC_ISSUER` / `OIDC_AUDIENCE` / `OIDC_ROLES_CLAIM` / `OIDC_ADMIN_GROUPS` / `OIDC_ANALYST_GROUPS` | — / — / groups / — / — | Sign-in with your identity provider: Bearer JWTs are validated against the issuer's keys; the principal is the user, roles come from the groups claim (required in production, with `AUTH_ENABLED`) |
+| `REDIS_URL` | — | Shares rate limits, caches, the model concurrency budget, the kill switch and metrics across workers and replicas; falls back to per-process state if Redis is unreachable |
+| `MAX_INFLIGHT_REQUESTS` | 32 | Questions answered at once per process; more get a fast 503 + Retry-After |
+| `SQL_GENERATION_ENABLED` | true | Kill switch default; admins can override it at runtime (`/api/admin/kill-switch`) |
+| `MAX_QUERY_COST_BY_ROLE` | — | Per-role EXPLAIN cost ceilings, e.g. `analyst:500000,admin:5000000` |
+| `LOG_FORMAT` / `METRICS_ENABLED` / `METRICS_TOKEN` | text / true / — | `json` logs carry request id and principal; Prometheus metrics at `/metrics` |
+| `AUTO_MIGRATE` | on outside production | Apply migrations on first use; production runs `python -m scripts.migrate` |
+| `STARTUP_REQUIRE_MODEL` / `MAX_REFLECT_TABLES` | on in production / 2000 | Refuse to start without the model; bound schema reflection (only semantic-layer tables are reflected) |
 
 For production, set `AUTH_ENABLED=true` and issue separate long random keys for
 the `analyst` (chat) and `admin` (dashboard) roles. Send each key in
@@ -121,10 +255,60 @@ Set `APP_ENV=production` for a deployment. Startup then rejects missing API
 authentication, a localhost browser origin, deterministic fallback, or an
 unconfigured local model instead of quietly starting in an insecure mode.
 
+## Semantic layer
+
+Everything domain-specific is configuration in one YAML file per deployment
+(`backend/semantic/default.yaml` for the bundled demo store): approved tables and
+columns with descriptions, synonyms and allowed values, governed metric formulas,
+Question→SQL examples, the default date column and business time zone, and the
+help-text wording. With `column_policy: catalog`, columns not listed are invisible
+to the agent and rejected in SQL, so new database columns stay hidden until approved.
+Examples are checked against the SQL policy on load; failing ones are dropped.
+
+To connect another database:
+
+```bash
+cd backend
+TABLE_PREFIX= DATABASE_URL=... python -m scripts.generate_semantic_layer --output semantic/acme.yaml
+# review: describe columns, delete anything not approved, add metrics/examples,
+# set time.default and legacy_rules: false
+SEMANTIC_LAYER_PATH=semantic/acme.yaml SEMANTIC_STRICT=true uvicorn app.main:app --port 8001
+```
+
+The generator leaves out policy-sensitive columns and anything that looks like
+personal data (email, phone, address, ...) and reports them for manual review.
+
+Column names and enum values in the layer also count as defined vocabulary: a question
+such as "How many preferred customers do we have?" or "customers by location type (condo,
+apartment)" is answered, not sent back for clarification. Genuinely vague requests ("recent
+sales", "top customers", "compare them") still get a clarifying question.
+
+## Guardrails
+
+All guardrail policy lives in `backend/app/guardrails/policy.yaml` (sensitive columns,
+allowed functions, limits, PII and prompt-injection patterns). Every refusal returns a
+stable `error_code` and `request_id`; raw errors go only to logs and the audit table.
+
+```bash
+cd backend
+python -m scripts.run_benchmark --suite redteam --fail-on-error   # adversarial suite (43 cases)
+python -m scripts.grants --verify --database-url "$OWNER_URL"      # check DB-level column grants, rolled back
+python -m scripts.grants --apply  --database-url "$OWNER_URL"      # create datagenie_query / datagenie_app grants
+python -m scripts.grants --verify --database-url "$OWNER_URL"      # prove least privilege on the active dataset (rolled back)
+python -m scripts.export_feedback_cases                            # 👎 answers -> review candidates
+```
+
+In Docker, `data/init/04_grants.sql` (generated by `scripts/grants.py`) gives the API's
+query role column-level `SELECT` on approved columns only, so personal-data columns
+are refused by Postgres even if application validation were bypassed.
+
 ## Layout
 
 ```
 backend/app/{main,graph,classifier,schema_introspection,schema_retrieval,metrics,llm,fallback_sql,sql_validation,db,visualization,answer,conversation_store,config,tables,schemas,logging_config}.py
-backend/{local_db/README.md (connection notes),data/schema.sql,scripts/{seed_db,run_benchmark}.py,benchmark/questions.yaml,benchmark_results.json,tests/test_*.py}
+backend/semantic/{tpcds,default}.yaml                  # semantic layers: TPC-DS (app) and dg_* demo (tests)
+backend/scripts/{load_tpcds,seed_db,run_benchmark,golden,redteam,release_gate,grants,load_test}.py
+backend/benchmark/{golden,golden_demo,redteam_tpcds,redteam,questions}.yaml
+backend/tests/test_*.py
 frontend/{app/{page,layout,globals.css},components/{ChatMessage,ClarificationCard,SqlPreview,QueryDetails,ChartView,DataTable}.tsx,lib/{api,types}.ts}
 ```

@@ -1,0 +1,580 @@
+# Semantic layer for the bundled demo store schema (dg_* tables).
+#
+# This file is the only place the agent learns business meaning: approved
+# tables and columns, descriptions, synonyms, allowed values and governed metric
+# formulas. Point SEMANTIC_LAYER_PATH at another file to use another database.
+# Refresh after schema changes with:
+#   python -m scripts.generate_semantic_layer --update semantic/default.yaml
+#
+# column_policy: catalog  -> only columns listed here are visible (default-deny)
+# legacy_rules: true      -> enables the hand-written retail parsing rules in
+#                            app/query_spec.py; keep false for other databases.
+version: 2026-12-05.1
+domain:
+  name: Data Genie
+  subject: store data
+  summary: orders, customers, products, payments, categories, reviews, returns, inventory, shipments, campaigns
+    and subscriptions
+  example_questions:
+  - How many orders were placed in 2024?
+  - Total revenue by product category
+  - Top 5 products by revenue
+time:
+  timezone: UTC
+  default:
+    table: orders
+    column: order_date
+column_policy: catalog
+legacy_rules: true
+tables:
+  categories:
+    description: Product merchandising categories.
+    synonyms:
+    - category
+    columns:
+      category_id: category key
+      category_name: display category
+      description: ''
+      parent_category_id: parent category
+      department: ''
+      is_active: ''
+      created_at: ''
+      updated_at: ''
+      image_url: ''
+      display_order: ''
+      slug: ''
+      meta_title: ''
+      meta_description: ''
+      tax_rate: ''
+      notes: ''
+  customers:
+    description: Store customers and their market segment.
+    synonyms:
+    - customer
+    - client
+    - buyer
+    - signup
+    - segment
+    columns:
+      customer_id: customer key
+      first_name: ''
+      last_name: ''
+      gender: ''
+      country: customer country
+      state: ''
+      city: ''
+      signup_date: account creation date
+      customer_segment: commercial segment
+      lifetime_value_tier: ''
+      is_active: ''
+      preferred_channel: ''
+  products:
+    description: Sellable catalog products.
+    synonyms:
+    - product
+    - item
+    - sku
+    - catalog
+    - price
+    - cost
+    - profit
+    - margin
+    columns:
+      product_id: product key
+      sku: ''
+      product_name: product name
+      description: ''
+      category_id: merchandising category
+      brand: ''
+      unit_price: current list price
+      cost_price: unit cost
+      weight_kg: ''
+      dimensions: ''
+      color: ''
+      size: ''
+      material: ''
+      is_active: ''
+      created_at: ''
+      discontinued_date: ''
+      supplier_name: ''
+      warranty_months: ''
+  orders:
+    description: Customer purchase headers; one order has many order items.
+    synonyms:
+    - order
+    - purchase
+    - sales
+    - revenue
+    - sold
+    - sell
+    - buyer
+    - spend
+    - spent
+    columns:
+      order_id: order key
+      customer_id: buyer
+      order_date: placed date
+      required_date: ''
+      shipped_date: ''
+      ship_country: ''
+      ship_state: ''
+      ship_city: ''
+      status: fulfilment status
+      payment_method: ''
+      shipping_method: ''
+      subtotal: ''
+      tax_amount: ''
+      shipping_cost: ''
+      discount_amount: ''
+      total_amount: charged order total
+      currency: ''
+      notes: ''
+    enums:
+      status:
+      - pending
+      - processing
+      - shipped
+      - delivered
+      - cancelled
+      - returned
+  order_items:
+    description: Individual product lines sold on orders.
+    synonyms:
+    - item
+    - line item
+    - units
+    - quantity
+    - sales
+    - revenue
+    - sold
+    columns:
+      order_item_id: line key
+      order_id: parent order
+      product_id: sold product
+      quantity: units
+      unit_price: ''
+      discount_pct: ''
+      tax_pct: ''
+      line_total: net line amount
+      returned_quantity: returned units
+      return_reason: ''
+      fulfillment_status: ''
+      warehouse_code: ''
+      gift_wrap: ''
+      notes: ''
+      created_at: ''
+  payments:
+    description: Payment attempts and collections for orders.
+    synonyms:
+    - payment
+    - paid
+    - refund
+    columns:
+      payment_id: payment key
+      order_id: paid order
+      customer_id: ''
+      payment_date: payment date
+      amount: attempted amount
+      currency: ''
+      payment_method: ''
+      status: payment outcome
+      gateway: ''
+      billing_country: ''
+      billing_city: ''
+      failure_reason: ''
+      refunded_amount: ''
+      processed_at: ''
+    enums:
+      status:
+      - succeeded
+      - failed
+      - refunded
+      - pending
+  product_reviews:
+    description: Customer product ratings and reviews.
+    synonyms:
+    - review
+    - rating
+    - stars
+    - feedback
+    columns:
+      review_id: review key
+      product_id: reviewed product
+      customer_id: reviewer
+      order_id: ''
+      rating: one to five rating
+      title: ''
+      body: ''
+      review_date: review date
+      helpful_votes: ''
+      verified_purchase: ''
+      sentiment: ''
+      language: ''
+      source: ''
+      is_approved: ''
+      response_text: ''
+      response_date: ''
+  regions:
+    description: Sales and operating geographic regions.
+    synonyms:
+    - region
+    columns:
+      region_id: region key
+      region_name: region name
+      country: country
+  departments:
+    description: Internal operating departments.
+    synonyms:
+    - department
+    columns:
+      department_id: department key
+      department_name: department name
+      region_id: operating region
+  employees:
+    description: Employees responsible for sales and operations.
+    synonyms:
+    - employee
+    - staff
+    columns:
+      employee_id: employee key
+      employee_name: employee name
+      department_id: employing department
+      hire_date: hire date
+  suppliers:
+    description: Product suppliers.
+    synonyms:
+    - supplier
+    columns:
+      supplier_id: supplier key
+      supplier_name: supplier name
+      region_id: supplier region
+  supplier_products:
+    description: Supplier-to-product sourcing relationship.
+    synonyms:
+    - sourcing
+    columns:
+      supplier_id: supplier
+      product_id: product
+      supplier_cost: agreed unit cost
+  warehouses:
+    description: Inventory fulfilment warehouses.
+    synonyms:
+    - warehouse
+    columns:
+      warehouse_id: warehouse key
+      warehouse_name: warehouse name
+      region_id: warehouse region
+  inventory:
+    description: Current on-hand and reorder inventory by product and warehouse.
+    synonyms:
+    - inventory
+    - stock
+    - on hand
+    columns:
+      inventory_id: inventory key
+      warehouse_id: warehouse
+      product_id: stocked product
+      quantity_on_hand: available units
+      reorder_level: replenishment threshold
+  shipments:
+    description: Outbound shipments for orders.
+    synonyms:
+    - shipment
+    - shipping
+    - delivery
+    columns:
+      shipment_id: shipment key
+      order_id: shipped order
+      warehouse_id: origin warehouse
+      shipped_at: ship timestamp
+      status: shipment status
+  returns:
+    description: Customer return cases tied to orders and order items.
+    synonyms:
+    - return
+    - refund
+    columns:
+      return_id: return key
+      order_id: returned order
+      order_item_id: returned line
+      return_date: return date
+      status: return outcome
+  invoices:
+    description: Billing invoices generated for orders.
+    synonyms:
+    - invoice
+    - bill
+    - billing
+    columns:
+      invoice_id: invoice key
+      order_id: invoiced order
+      invoice_date: invoice date
+      amount_due: invoice amount
+      status: invoice status
+  campaigns:
+    description: Marketing campaigns.
+    synonyms:
+    - campaign
+    - marketing
+    - conversion
+    columns:
+      campaign_id: campaign key
+      campaign_name: campaign name
+      start_date: campaign start
+      budget: campaign budget
+  campaign_members:
+    description: Customer campaign audience and conversion membership.
+    synonyms:
+    - campaign member
+    - conversion
+    columns:
+      campaign_id: campaign
+      customer_id: targeted customer
+      joined_at: enrollment date
+      converted: whether customer converted
+  support_tickets:
+    description: Customer support cases.
+    synonyms:
+    - ticket
+    - support
+    columns:
+      ticket_id: ticket key
+      customer_id: requesting customer
+      order_id: related order
+      opened_at: opened date
+      status: ticket status
+  plans:
+    description: Subscription plans.
+    synonyms:
+    - plan
+    columns:
+      plan_id: plan key
+      plan_name: plan name
+      monthly_price: monthly fee
+  subscriptions:
+    description: Customer subscription lifecycle records.
+    synonyms:
+    - subscription
+    - subscriber
+    - churn
+    columns:
+      subscription_id: subscription key
+      customer_id: subscriber
+      plan_id: selected plan
+      started_at: start date
+      status: subscription status
+  vendors:
+    description: Third-party service vendors such as logistics providers.
+    synonyms:
+    - vendor
+    columns:
+      vendor_id: vendor key
+      vendor_name: vendor name
+      service_type: provided service
+metrics:
+- name: total_revenue
+  description: Sum of order line totals net of item discounts
+  expression: SUM(oi.quantity * oi.unit_price * (1 - oi.discount_pct))
+  tables:
+  - order_items
+  - orders
+  synonyms:
+  - revenue
+  - sales
+  - total sale
+  - turnover
+  - gmv
+  - income
+  unit: currency
+- name: net_revenue_after_returns
+  description: Revenue after item discounts and returned units
+  expression: SUM((oi.quantity - oi.returned_quantity) * oi.unit_price * (1 - oi.discount_pct))
+  tables:
+  - order_items
+  - orders
+  synonyms:
+  - net of returns
+  - net revenue
+  - revenue after returns
+  supersedes:
+  - total_revenue
+  - refund_rate
+  unit: currency
+- name: total_orders
+  description: Count of orders
+  expression: COUNT(DISTINCT o.order_id)
+  tables:
+  - orders
+  synonyms:
+  - orders
+  - order count
+  - number of orders
+- name: avg_order_value
+  description: Average order total (AOV)
+  expression: AVG(o.total_amount)
+  tables:
+  - orders
+  synonyms:
+  - aov
+  - average order value
+  - average order
+  unit: currency
+- name: total_quantity
+  description: Total units sold
+  expression: SUM(oi.quantity)
+  tables:
+  - order_items
+  synonyms:
+  - units sold
+  - quantity sold
+  - items sold
+- name: avg_rating
+  description: Average product rating
+  expression: AVG(r.rating)
+  tables:
+  - product_reviews
+  synonyms:
+  - rating
+  - average rating
+  - stars
+- name: products_without_reviews
+  description: Products with no associated customer review
+  expression: LEFT JOIN dg_product_reviews r ON r.product_id = p.product_id WHERE r.review_id IS NULL
+  tables:
+  - products
+  - product_reviews
+  synonyms:
+  - no reviews
+  - without reviews
+  - never received feedback
+  - without feedback
+- name: total_payments
+  description: Sum of successful payments
+  expression: SUM(p.amount)
+  tables:
+  - payments
+  synonyms:
+  - payments
+  - collected
+  - cash collected
+  unit: currency
+- name: refund_rate
+  description: Share of order items returned
+  expression: SUM(oi.returned_quantity) * 1.0 / NULLIF(SUM(oi.quantity),0)
+  tables:
+  - order_items
+  synonyms:
+  - return rate
+  - refund rate
+  - returns
+- name: active_customers
+  description: Count of distinct customers with orders
+  expression: COUNT(DISTINCT o.customer_id)
+  tables:
+  - orders
+  - customers
+  synonyms:
+  - customers
+  - active customers
+  - buyers
+- name: discount_given
+  description: Total discount amount on orders
+  expression: SUM(o.discount_amount)
+  tables:
+  - orders
+  synonyms:
+  - discount
+  - discounts given
+  unit: currency
+- name: completed_orders
+  description: Count of delivered orders
+  expression: COUNT(*) FILTER (WHERE o.status = 'delivered')
+  tables:
+  - orders
+  synonyms:
+  - completed orders
+  - delivered orders
+- name: returned_orders
+  description: Count of distinct orders with a return case
+  expression: COUNT(DISTINCT r.order_id)
+  tables:
+  - returns
+  synonyms:
+  - returned order
+  - returned orders
+- name: inventory_units
+  description: Units on hand across inventory records
+  expression: SUM(i.quantity_on_hand)
+  tables:
+  - inventory
+  synonyms:
+  - most inventory
+  - least inventory
+  - inventory units
+  - units in stock
+  - units on hand
+  - on hand
+  - stock level
+  - most stock
+  - least stock
+- name: inventory_value
+  description: On-hand inventory valued at product cost
+  expression: SUM(i.quantity_on_hand * p.cost_price)
+  tables:
+  - inventory
+  - products
+  synonyms:
+  - inventory value
+  - stock value
+  unit: currency
+- name: customer_lifetime_value
+  description: Lifetime completed order spend per customer
+  expression: SUM(o.total_amount)
+  tables:
+  - orders
+  - customers
+  synonyms:
+  - customer lifetime value
+  - clv
+  - lifetime spend
+  unit: currency
+# Question -> SQL examples shown to the generator for similar questions. Each is
+# validated against the SQL policy and the visible schema when the layer loads;
+# an example that fails is dropped (or fails startup with SEMANTIC_STRICT).
+examples:
+- question: Top products by revenue
+  tags: [product, revenue, top, join, group]
+  sql: >-
+    SELECT p.product_name, SUM(oi.quantity * oi.unit_price * (1 - oi.discount_pct)) AS total_revenue
+    FROM dg_order_items oi JOIN dg_products p ON p.product_id = oi.product_id
+    GROUP BY p.product_name ORDER BY total_revenue DESC LIMIT 10
+- question: Monthly revenue trend
+  tags: [monthly, trend, revenue, date]
+  sql: >-
+    SELECT DATE_TRUNC('month', o.order_date) AS month, SUM(oi.quantity * oi.unit_price * (1 - oi.discount_pct)) AS total_revenue
+    FROM dg_orders o JOIN dg_order_items oi ON oi.order_id = o.order_id
+    GROUP BY 1 ORDER BY 1 LIMIT 500
+- question: Customers with above-average lifetime spend
+  tags: [customer, subquery, cte, average, spend]
+  sql: >-
+    WITH spend AS (SELECT o.customer_id, SUM(o.total_amount) AS total FROM dg_orders o GROUP BY o.customer_id)
+    SELECT customer_id, total FROM spend WHERE total > (SELECT AVG(total) FROM spend) ORDER BY total DESC LIMIT 100
+- question: Rank warehouses by inventory value
+  tags: [warehouse, inventory, value, rank, window]
+  sql: >-
+    SELECT w.warehouse_name, SUM(i.quantity_on_hand * p.cost_price) AS inventory_value,
+    RANK() OVER (ORDER BY SUM(i.quantity_on_hand * p.cost_price) DESC) AS value_rank
+    FROM dg_inventory i JOIN dg_warehouses w ON w.warehouse_id = i.warehouse_id
+    JOIN dg_products p ON p.product_id = i.product_id GROUP BY w.warehouse_name LIMIT 500
+- question: Campaign conversion rate
+  tags: [campaign, conversion, having, conditional]
+  sql: >-
+    SELECT c.campaign_name, AVG(CASE WHEN cm.converted THEN 1.0 ELSE 0 END) AS conversion_rate
+    FROM dg_campaign_members cm JOIN dg_campaigns c ON c.campaign_id = cm.campaign_id
+    GROUP BY c.campaign_name HAVING COUNT(*) > 0 LIMIT 500
+- question: Open support tickets by customer country
+  tags: [support, ticket, open, country, join]
+  sql: >-
+    SELECT c.country, COUNT(*) AS open_tickets FROM dg_support_tickets t
+    JOIN dg_customers c ON c.customer_id = t.customer_id
+    WHERE t.status = 'open' GROUP BY c.country ORDER BY open_tickets DESC LIMIT 500

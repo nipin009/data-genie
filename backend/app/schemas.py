@@ -6,11 +6,14 @@ from pydantic import BaseModel, Field
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
     conversation_id: Optional[str] = None
+    # Model provider for this question; None = the server default (LLM_PROVIDER).
+    model: Optional[Literal["ollama", "gemini"]] = None
 
 
 class ClarifyRequest(BaseModel):
     conversation_id: str
     answers: str = Field(..., min_length=1, max_length=2000)
+    model: Optional[Literal["ollama", "gemini"]] = None
 
 
 class ChartSpec(BaseModel):
@@ -33,6 +36,11 @@ class ChatResponse(BaseModel):
     clarification_questions: List[str] = []
     selected_tables: List[str] = []
     validation_error: Optional[str] = None
+    error_code: Optional[str] = None
+    warnings: List[str] = []
+    cached: bool = False
+    request_id: Optional[str] = None
+    model: Optional[str] = None  # provider:model that answered; None when no model was needed
     assistant_message_id: Optional[str] = None
 
 
