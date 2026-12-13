@@ -10,7 +10,7 @@ import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 
 @dataclass
@@ -28,6 +28,8 @@ class RequestTrace:
     provider: Optional[str] = None  # model provider chosen for this request (None = default)
     principal: str = "local"         # who asked; used for logs and database row-level security
     role: str = "local"
+    # Streaming listener for out-of-band notices (e.g. waiting for a model quota); never serialized.
+    on_event: Optional[Callable[[str, Dict[str, Any]], None]] = field(default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def remaining(self) -> Optional[float]:
@@ -46,6 +48,16 @@ class RequestTrace:
             self.llm_tokens += int(prompt_tokens or 0) + int(output_tokens or 0)
             self.llm_ms += ms
             self.llm_purposes.append(purpose)
+
+    def notify(self, kind: str, payload: Dict[str, Any]) -> None:
+        """Tell a streaming client about something happening inside a step; never fails the request."""
+        listener = self.on_event
+        if listener is None:
+            return
+        try:
+            listener(kind, payload)
+        except Exception:
+            pass
 
     def add_guardrail(self, code: Optional[str]) -> None:
         if code:

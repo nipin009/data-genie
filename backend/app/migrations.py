@@ -96,10 +96,16 @@ def _m3_request_log_principal_model(conn: Connection) -> None:
     _add_missing_columns(conn, "datagenie_request_logs", [("principal", "VARCHAR(120)"), ("model", "VARCHAR(120)")])
 
 
+def _m4_session_title(conn: Connection) -> None:
+    """Conversations can be renamed in the chat sidebar."""
+    _add_missing_columns(conn, "datagenie_sessions", [("title", "VARCHAR(200)")])
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "memory and request-log tables", _m1_memory),
     Migration(2, "admin audit trail", _m2_admin_audit),
     Migration(3, "request log principal and model", _m3_request_log_principal_model),
+    Migration(4, "conversation titles", _m4_session_title),
 ]
 LATEST = MIGRATIONS[-1].version
 

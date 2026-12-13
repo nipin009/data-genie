@@ -15,7 +15,7 @@ Guarantees:
 """
 import re
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple, TypedDict
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypedDict
 
 import sqlglot.expressions as exp
 from langgraph.graph import END, StateGraph
@@ -46,6 +46,7 @@ from .semantic_validation import TOP_N_ERROR, validate_semantics
 from .sql_validation import ValidationResult, validate_sql
 from .trace import RequestTrace, current_trace, end_trace, start_trace, timed
 from .visualization import choose_chart
+from . import presentation
 
 # Errors that a model rewrite cannot fix: stop instead of repairing.
 SERVICE_ERRORS = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "deadline_exceeded", "cancelled"}
@@ -705,7 +706,7 @@ def node_execute(state: AgentState) -> AgentState:
         _note("small_cells_suppressed")
         warnings.append(f"small_cells_suppressed:{suppressed}")
     chart = choose_chart(out["columns"], rows, state["question"])
-    answer = summarize_with_llm(state["question"], out["columns"], rows)
+    answer = summarize_with_llm(state["question"], out["columns"], rows, chart)
     if not rows:
         answer = grounded_answer(state["question"], out["columns"], rows, chart)
     if state.get("cache_key") and not state.get("cached"):
@@ -944,6 +945,9 @@ def _answered_by(trace: RequestTrace) -> Optional[str]:
 
 
 def _result(out: Dict[str, Any], trace: RequestTrace) -> Dict[str, Any]:
+    trace_data = trace.as_dict()
+    chart = out.get("chart", {"type": "table"})
+    rows = out.get("rows", [])
     return {
         "request_id": trace.request_id,
         "model": _answered_by(trace),
@@ -962,9 +966,17 @@ def _result(out: Dict[str, Any], trace: RequestTrace) -> Dict[str, Any]:
         "rows": out.get("rows", []),
         "row_count": out.get("row_count", 0),
         "truncated": out.get("truncated", False),
-        "chart": out.get("chart", {"type": "table"}),
+        "chart": chart,
         "answer": out.get("answer", ""),
-        "trace": trace.as_dict(),
+        "trace": trace_data,
+        "interpretation": presentation.interpretation(out.get("query_spec"), chart, out.get("selected_tables"))
+        if out.get("sql") else "",
+        "steps": presentation.steps(trace_data),
+        "llm_calls": trace_data.get("llm_calls", 0),
+        "repaired": bool(out.get("retry_count")),
+        "follow_ups": presentation.follow_ups(out.get("question") or "", out.get("columns", []), rows, chart,
+                                              out.get("query_spec"))
+        if out.get("sql") and "\n" not in (out.get("question") or "") else [],
     }
 
 
@@ -982,17 +994,49 @@ def run_question(question: str, history: Optional[List[Dict[str, Any]]] = None,
 
 def run_question_stream(question: str, history: Optional[List[Dict[str, Any]]] = None,
                         request_id: Optional[str] = None, role: str = "local",
-                        provider: Optional[str] = None, principal: str = "local") -> Iterator[Tuple[str, Dict[str, Any]]]:
-    """Yield ("status", {...}) per completed node, then ("final", result)."""
+                        provider: Optional[str] = None, principal: str = "local",
+                        on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None
+                        ) -> Iterator[Tuple[str, Dict[str, Any]]]:
+    """Yield progress events as the workflow runs, then ("final", result).
+
+    Per completed node: ("status", {stage, node}) and ("step", {node, label, ms}).
+    As soon as they are known: ("plan", {interpretation, tables}) after planning,
+    ("sql", {sql, tables, repaired, cached}) once the SQL has passed validation
+    (before it runs), and ("result", {columns, rows, row_count, truncated, chart})
+    after execution. ``on_event`` receives out-of-band notices raised inside a
+    node, such as ("wait", {...}) while a hosted model's quota is paced.
+    """
     cache.configure_from_settings(get_settings())
     trace = start_trace(request_id, provider=provider, principal=principal, role=role)
+    trace.on_event = on_event
     state: Dict[str, Any] = dict(_initial_state(question, history, trace.request_id, role))
+    plan_sent = False
     try:
         for update in get_graph().stream(dict(state), stream_mode="updates"):
             for node, delta in (update or {}).items():
-                if delta:
-                    state.update(delta)
+                delta = delta or {}
+                state.update(delta)
                 yield "status", {"stage": STAGES.get(node, node), "node": node}
+                if node in presentation.STEP_LABELS:
+                    yield "step", {"node": node, "label": presentation.STEP_LABELS[node],
+                                   "ms": trace.timings.get(node), "ok": not delta.get("validation_error")}
+                if not plan_sent and node in ("retrieve", "cache_lookup") and (
+                        delta.get("query_spec") is not None or delta.get("selected_tables")):
+                    plan_sent = True
+                    yield "plan", {"interpretation": presentation.interpretation(
+                        state.get("query_spec"), None, state.get("selected_tables")),
+                        "tables": list(state.get("selected_tables") or [])}
+                sql_ready = (node == "validate" and not delta.get("validation_error")) or \
+                    (node == "cache_lookup" and delta.get("cached"))
+                if sql_ready and state.get("sql"):
+                    yield "sql", {"sql": state["sql"], "tables": list(state.get("selected_tables") or []),
+                                  "repaired": bool(state.get("retry_count")), "cached": bool(state.get("cached"))}
+                if node == "execute" and delta.get("done"):
+                    yield "result", {"columns": state.get("columns", []), "rows": state.get("rows", []),
+                                     "row_count": state.get("row_count", 0),
+                                     "truncated": bool(state.get("truncated")),
+                                     "chart": state.get("chart") or {"type": "table"}}
     finally:
+        trace.on_event = None
         end_trace(trace.request_id)
     yield "final", _result(state, trace)
