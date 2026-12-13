@@ -4,6 +4,7 @@ Never invents numbers: every figure is extracted from rows. Handles empty
 results, single KPIs, grouped breakdowns, and row listings.
 """
 from decimal import ROUND_HALF_UP, Decimal
+import re
 from typing import Dict, List, Optional
 
 
@@ -27,6 +28,60 @@ def _fmt(v) -> str:
     return str(v)
 
 
+def _cell(column: str, value) -> str:
+    """Like _fmt, but years and identifiers are printed as-is (1998, not 1,998)."""
+    if isinstance(value, int) and not isinstance(value, bool) and _PLAIN_INT.search(column or ""):
+        return str(value)
+    return _fmt(value)
+
+
+_PLAIN_INT = re.compile(r"(^|_)(year|yr|sk|id|key|number|num|code|zip)$", re.I)
+
+
+def _label(column: str) -> str:
+    base = re.sub(r"^([a-z]{1,2}|inv)_", "", column) if len(column) > 4 else column
+    text = base.replace("_", " ").strip()
+    return text[:1].upper() + text[1:] if text else column
+
+
+def _series_line(name: str, x: str, points: List[Dict], y: str, over_time: bool) -> str:
+    values = [p for p in points if isinstance(p.get(y), (int, float, Decimal)) and not isinstance(p.get(y), bool)]
+    if not values:
+        return f"- **{name}**: no values"
+    top = max(values, key=lambda p: p[y])
+    if over_time and len(values) > 1:
+        first, last = values[0], values[-1]
+        return (f"- **{name}**: {_fmt(first[y])} in {_cell(x, first.get(x))} → {_fmt(last[y])} in {_cell(x, last.get(x))}; "
+                f"highest {_fmt(top[y])} in {_cell(x, top.get(x))}")
+    return f"- **{name}**: highest {_fmt(top[y])} for {_cell(x, top.get(x))}"
+
+
+def _multi_series(columns: List[str], rows: List[Dict], chart: Optional[Dict]) -> Optional[str]:
+    """One bullet per plotted series, for charts with several measures or a series column."""
+    if not chart or chart.get("type") not in ("line", "bar"):
+        return None
+    x = chart.get("x")
+    ys = [y for y in (chart.get("ys") or []) if y in columns]
+    series = chart.get("series")
+    if not x or x not in columns or not ys or (len(ys) < 2 and not series):
+        return None
+    over_time = chart.get("type") == "line"
+    if series and series in columns:
+        y = ys[0]
+        groups: Dict[str, List[Dict]] = {}
+        for r in rows:
+            groups.setdefault(str(r.get(series)), []).append(r)
+        if over_time:
+            for points in groups.values():
+                points.sort(key=lambda r: str(r.get(x)))
+        lines = [_series_line(f"{name}", x, points, y, over_time) for name, points in list(groups.items())[:8]]
+        head = f"{_label(y)} by {_label(x).lower()} for {len(groups)} {_label(series).lower()} values:"
+    else:
+        lines = [_series_line(_label(y), x, rows, y, over_time) for y in ys[:6]]
+        head = f"Based on {len(rows)} rows in the database:"
+    return head + "\n\n" + "\n".join(lines)
+
+
 def grounded_answer(question: str, columns: List[str], rows: List[Dict], chart: Optional[Dict] = None) -> str:
     n = len(rows)
     if n and all(v is None for r in rows for v in r.values()):
@@ -35,24 +90,27 @@ def grounded_answer(question: str, columns: List[str], rows: List[Dict], chart: 
         return ("I found no matching data for that question. Try widening the date range, "
                 "removing a filter, or checking the spelling of names.")
     if n == 1 and len(columns) <= 4:
-        parts = ", ".join(f"{c} = {_fmt(r)}" for c, r in zip(columns, [rows[0][c] for c in columns]))
+        parts = ", ".join(f"{c} = {_cell(c, r)}" for c, r in zip(columns, [rows[0][c] for c in columns]))
         return f"Based on the database, the result is: {parts}."
+    multi = _multi_series(columns, rows, chart)
+    if multi:
+        return multi
     # time series
-    if chart and chart.get("type") == "line" and len(columns) >= 2:
+    if chart and chart.get("type") == "line" and len(columns) >= 2 and not chart.get("series"):
         x, y = columns[0], chart.get("y") or columns[1]
         first, last = rows[0], rows[-1]
         peak = max(rows, key=lambda r: (r.get(y) or 0) if isinstance(r.get(y), (int, float)) else 0)
         return (f"Based on {n} time periods in the database: {y} went from {_fmt(first.get(y))} "
-                f"({first.get(x)}) to {_fmt(last.get(y))} ({last.get(x)}), peaking at {_fmt(peak.get(y))} in {peak.get(x)}.")
+                f"({_cell(x, first.get(x))}) to {_fmt(last.get(y))} ({_cell(x, last.get(x))}), peaking at {_fmt(peak.get(y))} in {_cell(x, peak.get(x))}.")
     # categorical breakdown
     if len(columns) == 2 and n <= 20:
         top = rows[0]
-        items = "; ".join(f"{r[columns[0]]}: {_fmt(r[columns[1]])}" for r in rows[:5])
+        items = "; ".join(f"{_cell(columns[0], r[columns[0]])}: {_fmt(r[columns[1]])}" for r in rows[:5])
         more = f" (+{n-5} more)" if n > 5 else ""
         return f"Based on {n} groups in the database, the top result is {top[columns[0]]} with {_fmt(top[columns[1]])} {columns[1]}. Breakdown: {items}{more}."
     # row listing
     shown = min(n, 5)
     head = "; ".join(
-        "(" + ", ".join(f"{c}={_fmt(r[c])}" for c in columns[:4]) + ")" for r in rows[:shown])
+        "(" + ", ".join(f"{c}={_cell(c, r[c])}" for c in columns[:4]) + ")" for r in rows[:shown])
     more = f" and {n - shown} more rows" if n > shown else ""
     return f"I found {n} matching rows in the database. First {shown}: {head}{more}."

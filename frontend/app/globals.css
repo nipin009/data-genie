@@ -2,5 +2,63 @@
 @tailwind components;
 @tailwind utilities;
 
-::-webkit-scrollbar { width: 8px; height: 8px; }
-::-webkit-scrollbar-thumb { background: #334155; border-radius: 8px; }
+/* Data Genie palette: an "ink" query console. Teal is the query accent; SQL tokens
+   get their own colors so generated SQL reads like an editor. Values are RGB triplets. */
+:root {
+  --ink: 246 248 250; --surface-1: 255 255 255; --surface-2: 241 244 247; --surface-3: 231 236 241;
+  --line: 221 227 234; --line-strong: 199 208 218;
+  --fg: 17 24 33; --fg-muted: 76 88 104; --fg-subtle: 120 132 148;
+  --accent: 13 148 136; --accent-fg: 15 118 110; --accent-ink: 255 255 255;
+  --ok: 22 163 74; --warn: 202 138 4; --bad: 220 38 38;
+  --sql-kw: 124 58 237; --sql-fn: 8 145 178; --sql-str: 194 65 12; --sql-num: 180 83 9; --sql-cmt: 120 132 148; --sql-id: 17 24 33;
+  --grid: 17 24 33;
+  color-scheme: light;
+}
+.dark {
+  --ink: 9 12 16; --surface-1: 15 19 25; --surface-2: 21 27 35; --surface-3: 30 38 49;
+  --line: 35 43 54; --line-strong: 52 63 78;
+  --fg: 230 236 242; --fg-muted: 150 162 178; --fg-subtle: 104 117 134;
+  --accent: 45 212 191; --accent-fg: 94 234 212; --accent-ink: 4 47 46;
+  --ok: 74 222 128; --warn: 250 204 21; --bad: 248 113 113;
+  --sql-kw: 196 181 253; --sql-fn: 103 232 249; --sql-str: 253 186 116; --sql-num: 252 211 77; --sql-cmt: 104 117 134; --sql-id: 226 232 240;
+  --grid: 230 236 242;
+  color-scheme: dark;
+}
+
+html, body { height: 100%; }
+body { @apply bg-ink text-fg font-sans antialiased; font-feature-settings: "cv11", "ss01"; }
+
+/* Faint graph-paper behind the conversation: the "query console" texture. */
+.bg-grid {
+  background-image:
+    linear-gradient(rgb(var(--grid) / 0.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(var(--grid) / 0.035) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+.text-shimmer {
+  background: linear-gradient(90deg, rgb(var(--fg-muted)) 0%, rgb(var(--accent-fg)) 50%, rgb(var(--fg-muted)) 100%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  @apply animate-shimmer;
+}
+.tabular { font-variant-numeric: tabular-nums; }
+
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-thumb { background: rgb(var(--line-strong)); border-radius: 9px; border: 2px solid transparent; background-clip: padding-box; }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* Markdown answers */
+.prose-answer p { @apply my-2 leading-7; }
+.prose-answer ul { @apply my-2 list-disc pl-5; }
+.prose-answer ol { @apply my-2 list-decimal pl-5; }
+.prose-answer li { @apply my-0.5; }
+.prose-answer strong { @apply font-semibold text-fg; }
+.prose-answer code { @apply rounded bg-surface-2 px-1 py-0.5 font-mono text-[0.85em] text-accent-fg; }
+.prose-answer table { @apply my-2 w-full text-sm; }
+.prose-answer th { @apply border-b border-line py-1 pr-3 text-left font-medium text-fg-muted; }
+.prose-answer td { @apply border-b border-line/60 py-1 pr-3; }
+
+/* Recharts: inherit theme colors */
+.recharts-cartesian-grid line { stroke: rgb(var(--line)); }
+.recharts-text { fill: rgb(var(--fg-subtle)); font-size: 11px; }
+.recharts-legend-item-text { color: rgb(var(--fg-muted)) !important; font-size: 12px; }
