@@ -84,7 +84,7 @@ def graph_llm(monkeypatch):
 
     def fake(question, ctx, history=None, variant=0):
         calls.append(variant)
-        return {0: "SELECT 1", 1: "SELECT 2", 2: "SELECT 3"}[len(calls) - 1]
+        return {0: "SELECT 1", 1: "SELECT 2", 2: "SELECT 3"}[variant]  # by prompt, not call order (concurrent)
     monkeypatch.setattr(graph, "generate_sql_with_llm", fake)
     monkeypatch.setattr(graph, "has_llm_runtime", lambda: True)
     monkeypatch.setattr(graph, "get_settings", lambda: SimpleNamespace(SQL_CANDIDATES=2))
@@ -102,7 +102,7 @@ def test_model_sql_gets_an_independently_prompted_second_candidate(graph_llm):
     graph, calls = graph_llm
     out = graph.node_generate({"question": "q"})
     assert out["sql"] == "SELECT 1" and out["alternatives"] == [{"sql": "SELECT 2", "source": "generated"}]
-    assert calls == [0, 1]  # the second call carries the variant note
+    assert sorted(calls) == [0, 1]  # the second call carries the variant note; both run at once
 
 
 def test_verified_answers_and_single_candidate_mode_add_no_calls(graph_llm, monkeypatch):

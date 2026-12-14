@@ -299,6 +299,15 @@ def _gemini_pace(model: str, budget) -> None:
         time.sleep(float(wait))
 
 
+def _quota_error(kind: str, response) -> "GuardrailError":
+    """A 429 as a service error: a used-up daily quota does not lift in seconds, so it is
+    reported as such instead of "busy, try again"."""
+    quota = _quota_name(response) if response is not None else ""
+    if "perday" in quota.lower():
+        return GuardrailError("llm_quota_exhausted", f"{kind} model daily quota used up ({quota})")
+    return GuardrailError("llm_busy", f"{kind} model quota or rate limit reached (HTTP 429)")
+
+
 def _quota_name(response) -> str:
     """Which Google quota was exceeded (e.g. requests per minute, per day, tokens per minute)."""
     try:
@@ -375,6 +384,10 @@ def _gemini_call(base_url: str, model: str, system: str, user: str, response_sch
     parts = (candidates[0].get("content") or {}).get("parts") or []
     text = "".join(str(p.get("text") or "") for p in parts if not p.get("thought")).strip()
     usage = data.get("usageMetadata") or {}
+    cached = int(usage.get("cachedContentTokenCount") or 0)
+    trace = current_trace()
+    if cached and trace is not None:
+        trace.add_cached_tokens(cached)
     return text, int(usage.get("promptTokenCount") or 0), int(usage.get("candidatesTokenCount") or 0)
 
 
@@ -441,7 +454,7 @@ def _interaction(system: str, user: str, response_schema: Optional[dict] = None,
             # str(exc) carries only the URL, which holds no key.
             if status == 429:
                 breaker.failure()
-                last_error = GuardrailError("llm_busy", f"{kind} model quota or rate limit reached (HTTP 429)")
+                last_error = _quota_error(kind, exc.response)
             elif status >= 500:
                 breaker.failure()
                 last_error = GuardrailError("llm_unavailable", f"{kind} model request failed with HTTP {status}")

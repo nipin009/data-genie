@@ -37,6 +37,8 @@ PUBLIC_MESSAGES = {
     "execution_error": "The database could not run the generated query.",
     "db_busy": "The database is busy. Please try again shortly.",
     "llm_busy": "The language model is busy. Please try again shortly.",
+    "llm_quota_exhausted": ("The language model's daily request quota is used up. Please try again tomorrow, "
+                            "or choose another model."),
     "llm_timeout": "The language model did not respond in time. Please try again.",
     "llm_unavailable": "The language model is temporarily unavailable. Please try again in a minute.",
     "deadline_exceeded": "That question took too long to answer. Try a narrower question.",

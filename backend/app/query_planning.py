@@ -38,7 +38,7 @@ class StructuredQueryPlan(BaseModel):
 
 
 GOVERNED_PROMPT = """
-Also fill `model` with a plan over the governed MEASURES and DIMENSIONS listed
+Also fill the plan's `model` field with a plan over the governed MEASURES and DIMENSIONS listed
 below, using only their ids:
 - Revenue, sales, profit or units with no channel named: the all-channel
   measure (revenue, net_profit, units). A named channel: that channel's measure.
@@ -83,14 +83,16 @@ def plan_question(question: str, schema_context: str, model=None, model_context:
         from .llm import delimited, generate_structured, has_llm_runtime
         if not has_llm_runtime():
             return None
-        prompt = f"Schema context:\n{schema_context}\n\n"
         schema, system, max_tokens = StructuredQueryPlan, PLANNER_SYSTEM_PROMPT, None
+        # Fixed text first (the governed catalog, then the dataset notes that open the
+        # schema context), so the provider can reuse the prompt prefix across questions.
+        prompt = f"{model_context}\n\n" if model is not None else ""
+        prompt += f"Schema context:\n{schema_context}\n\n"
         if model is not None:
             # Room for the governed plan next to the usual fields: a cut-off JSON would drop the plan.
             max_tokens = max(get_settings().LLM_PLAN_MAX_TOKENS, 1024)
             import json
             schema, system = _governed_type(model), PLANNER_SYSTEM_PROMPT + GOVERNED_PROMPT
-            prompt += model_context + "\n\n"
             if previous:
                 prompt += ("PREVIOUS QUESTION AND PLAN (the question below may refine it):\n"
                            + delimited("previous_question", previous.get("question", "")) + "\n"

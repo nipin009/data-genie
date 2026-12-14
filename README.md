@@ -182,6 +182,20 @@ What makes it realistic:
 
     The same question is then answered from the example with no model call,
     and similar questions retrieve it as an example.
+- **Cost and latency:**
+  - A question that matches a verified example skips the classification call,
+    so it costs no model call at all.
+  - With `LLM_MERGED_INTENT_PLAN=true`, one call classifies and returns the
+    governed plan, which saves the planning call.
+  - Without compiled SQL, the two model-written candidates are requested at the
+    same time.
+  - Prompts open with fixed text: the governed catalog, then the dataset notes,
+    then the per-question tables. The provider can then reuse the prefix, and
+    `llm_cached_tokens` in the trace shows how much it did.
+  - A used-up daily quota (Gemini free tier: 500 requests per model per day)
+    is reported as `llm_quota_exhausted`, "try again tomorrow", not "busy".
+    The golden runner then stops at once instead of retrying; finish the run
+    with `--resume`.
 
 Larger scales work the same way (`--sf 10` is about 190M rows). The demo schema
 (`dg_*` tables, `semantic/default.yaml`, `scripts/seed_db.py`) is still used by
@@ -327,6 +341,7 @@ For reviewed cases, add a read-only `reference_sql` to a benchmark question to c
 | `RATE_LIMIT_PER_MINUTE` / `LLM_MAX_CONCURRENCY` / `DB_MAX_CONCURRENT_QUERIES` | 20 / 2 / 8 | Per-principal rate limit and global concurrency bounds |
 | `LLM_MERGED_INTENT_PLAN` | false | One structured LLM call returns intent and query plan (timed out on qwen2.5:7b; benchmark before enabling) |
 | `SQL_CANDIDATES` | 2 | SQL candidates per question, run side by side and compared; each extra one costs a model call (1 turns it off) |
+| `VERIFIED_EXAMPLES_PATH` | `<layer>.examples.yaml` | Verified-example bank merged into the semantic layer |
 | `LLM_KEEP_ALIVE` / `LLM_NUM_CTX` / `LLM_SQL_MAX_TOKENS` | 30m / 8192 / 512 | Ollama efficiency settings |
 | `SQL_CACHE_SIZE` / `RESULT_CACHE_TTL_SECONDS` / `SCHEMA_CACHE_TTL_SECONDS` | 1000 / 300 / 600 | Validated-SQL cache, result cache and schema refresh (0 disables) |
 | `MAX_SCHEMA_CONTEXT_CHARS` / `HISTORY_MAX_TURNS` | 6000 / 4 | Prompt size budgets |

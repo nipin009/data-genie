@@ -49,7 +49,14 @@ def analytical_match(actual: Dict[str, Any], expected: Dict[str, Any], ordered: 
 # ---- outcomes --------------------------------------------------------------------
 # Mirrors app.graph.SERVICE_ERRORS (a test keeps them equal): the model or the
 # database could not be reached, so the case says nothing about answer quality.
-SERVICE_ERRORS = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "deadline_exceeded", "cancelled"}
+SERVICE_ERRORS = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "llm_quota_exhausted",
+                  "deadline_exceeded", "cancelled"}
+# The model's daily quota is used up: retrying within the run cannot help.
+QUOTA_EXHAUSTED = "llm_quota_exhausted"
+
+
+def _quota_exhausted(row: Dict[str, Any]) -> bool:
+    return row.get("error_code") == QUOTA_EXHAUSTED or QUOTA_EXHAUSTED in (row.get("history_errors") or [])
 # correct: right answer (or rightly declined). wrong_executed: SQL ran and gave a
 # wrong answer, or answered what should have been declined: the dangerous kind.
 # no_answer: refused, asked to clarify, or took the wrong route without running SQL.
@@ -226,7 +233,7 @@ def run_case_with_retries(item: Dict[str, Any], provider: Optional[str] = None, 
         except Exception as exc:  # an exception is a case that did not run, never a crashed run
             row = _error_row(item, exc)
         row["attempts"] = attempt + 1
-        if row_outcome(row) != "not_run" or attempt == retries:
+        if row_outcome(row) != "not_run" or attempt == retries or _quota_exhausted(row):
             return row
         wait = backoff_s * (attempt + 1)
         reason = row.get("error_code") or row.get("error") or "an earlier turn of the conversation failed"
@@ -292,7 +299,10 @@ def run_golden(path: Optional[str] = None, provider: Optional[str] = None, ids: 
         row = run_case_with_retries(item, provider, retries, backoff_s, sleep, runner)
         results.append(row)
         streak = streak + 1 if row_outcome(row) == "not_run" else 0
-        if stop_after_not_run and streak >= stop_after_not_run:
+        if _quota_exhausted(row):
+            stopped = True
+            print("Stopping: the model's daily quota is used up. Re-run after it resets with --resume.", flush=True)
+        elif stop_after_not_run and streak >= stop_after_not_run:
             stopped = True
             print(f"Stopping: {streak} cases in a row could not run (quota or service down). "
                   "Re-run later with --resume to finish.", flush=True)
