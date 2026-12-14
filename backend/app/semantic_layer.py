@@ -22,12 +22,15 @@ import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, FrozenSet, List, Optional, Set, Tuple
 
 import yaml
 
 from .config import get_settings
 from .logging_config import log
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .semantic_model import SemanticModel
 
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "semantic" / "default.yaml"
 
@@ -103,6 +106,8 @@ class SemanticLayer:
     # ``require`` (and must not match ``forbid``), else it goes back for repair
     # with ``message``. Guidance is advice to the model; checks are verified.
     checks: Tuple["SqlCheck", ...] = ()
+    # Governed facts, dimensions and measures the SQL compiler builds from (app/semantic_model.py).
+    model: Optional["SemanticModel"] = None
     _specific: Optional[FrozenSet[str]] = field(default=None, repr=False, compare=False)
 
     # -- naming -------------------------------------------------------------
@@ -333,7 +338,16 @@ def parse(raw: dict, digest: str = "") -> SemanticLayer:
                   for e in (raw.get("examples") or []) if e.get("question") and e.get("sql")],
         guidance=_tuple(raw.get("guidance")),
         checks=_checks(raw.get("checks")),
+        model=_model(raw.get("semantic_model"), tables),
     )
+
+
+def _model(raw, tables: Dict[str, "TableSpec"]):
+    from .semantic_model import ModelError, parse_model
+    try:
+        return parse_model(raw, {name: list(t.columns) for name, t in tables.items()})
+    except ModelError as exc:
+        raise SemanticLayerError(str(exc)) from exc
 
 
 def load(path: Optional[Path] = None) -> SemanticLayer:

@@ -50,7 +50,8 @@ class ChatResponse(BaseModel):
     llm_calls: int = 0
     repaired: bool = False
     follow_ups: List[str] = []
-    # Where the SQL came from: "verified" (a curated example), "cached" or "generated".
+    # Where the SQL came from: "verified" (a curated example), "compiled" (built by code from the
+    # governed semantic model), "cached" or "generated" (written by the model).
     answer_source: Optional[str] = None
     verified_example: Optional[str] = None  # the verified example's question, when answer_source is "verified"
 
