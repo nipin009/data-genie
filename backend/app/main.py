@@ -254,8 +254,29 @@ def _to_response(cid: str, result: dict, assistant_message_id: Optional[str] = N
         follow_ups=result.get("follow_ups") or [],
         answer_source=result.get("answer_source"),
         verified_example=result.get("verified_example"),
-        consensus=result.get("consensus"),
+        consensus=_public_consensus(result.get("consensus")),
+        checks=result.get("checks") or [],
+        assumptions=result.get("assumptions") or [],
+        confidence=result.get("confidence"),
     )
+
+
+def _public_consensus(consensus: Optional[dict]) -> Optional[dict]:
+    """The other candidate's SQL is shown only where SQL previews are allowed."""
+    if not consensus or get_settings().ALLOW_SQL_PREVIEW or not consensus.get("alternative"):
+        return consensus
+    return {**consensus, "alternative": {k: v for k, v in consensus["alternative"].items() if k != "sql"}}
+
+
+def _public_message(message: dict) -> dict:
+    """A stored message as the history endpoint returns it: SQL only where previews are allowed."""
+    meta = message.get("metadata")
+    if not meta or get_settings().ALLOW_SQL_PREVIEW:
+        return message
+    meta = {k: v for k, v in meta.items() if k != "sql"}
+    if meta.get("consensus"):
+        meta["consensus"] = _public_consensus(meta["consensus"])
+    return {**message, "metadata": meta}
 
 
 def _audit(cid: str, request_text: str, result: Optional[dict], started: float, error: Optional[str] = None,
@@ -618,9 +639,8 @@ def clarify(req: ClarifyRequest, request: Request):
 @app.get("/api/history/{cid}", response_model=ConversationHistory)
 def get_history(cid: str, request: Request):
     try:
-        return ConversationHistory(conversation_id=cid,
-                                   messages=store.history(cid, owner_id=request.state.principal,
-                                                           allow_admin=request.state.role == "admin"))
+        messages = store.history(cid, owner_id=request.state.principal, allow_admin=request.state.role == "admin")
+        return ConversationHistory(conversation_id=cid, messages=[_public_message(m) for m in messages])
     except PermissionError as exc:
         raise HTTPException(403, str(exc))
 

@@ -57,6 +57,12 @@ class ChatResponse(BaseModel):
     # SQL candidates compared for this answer: {candidates, agree, chosen, alternative:
     # {source, reading, row_count, sql}} when they disagreed; None with a single candidate.
     consensus: Optional[Dict[str, Any]] = None
+    # Checks on the result ({code, message}: empty-result diagnosis, impossible values,
+    # fewer groups than asked), the assumptions the answer took, and how far to trust it
+    # ({level: high|medium|low, reasons}).
+    checks: List[Dict[str, str]] = Field(default_factory=list)
+    assumptions: List[str] = Field(default_factory=list)
+    confidence: Optional[Dict[str, Any]] = None
 
 
 class FeedbackRequest(BaseModel):

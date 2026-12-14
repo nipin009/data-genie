@@ -32,6 +32,27 @@ export interface Step {
 
 export type MessageStatus = "streaming" | "done" | "error" | "stopped";
 
+/** Where the SQL that answered came from. */
+export type AnswerSource = "verified" | "compiled" | "generated" | "cached";
+
+export interface Consensus {
+  candidates: number;
+  agree: boolean | null;
+  chosen: AnswerSource;
+  /** Present when candidates disagreed: how the other one read the question. */
+  alternative?: { source: AnswerSource; reading: string; row_count: number; sql?: string } | null;
+}
+
+export interface ResultCheck {
+  code: string;
+  message: string;
+}
+
+export interface Confidence {
+  level: "high" | "medium" | "low";
+  reasons: string[];
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -63,6 +84,12 @@ export interface ChatMessage {
   requestId?: string | null;
   elapsedMs?: number;
   warnings?: string[];
+  answerSource?: AnswerSource | null;
+  verifiedExample?: string | null;
+  consensus?: Consensus | null;
+  checks?: ResultCheck[];
+  assumptions?: string[];
+  confidence?: Confidence | null;
 }
 
 export interface ChatResponsePayload {
@@ -89,6 +116,12 @@ export interface ChatResponsePayload {
   llm_calls?: number;
   repaired?: boolean;
   follow_ups?: string[];
+  answer_source?: AnswerSource | null;
+  verified_example?: string | null;
+  consensus?: Consensus | null;
+  checks?: ResultCheck[];
+  assumptions?: string[];
+  confidence?: Confidence | null;
 }
 
 export interface HistoryMessagePayload {
