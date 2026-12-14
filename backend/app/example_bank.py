@@ -58,6 +58,12 @@ def _examples() -> List[ExampleSpec]:
     return get_layer().active_examples()
 
 
+def question_similarity(a: str, b: str) -> float:
+    """Cosine of the content words, years, numbers and months masked (0..1)."""
+    x, y = set(_content(skeleton(a))), set(_content(skeleton(b)))
+    return len(x & y) / math.sqrt(len(x) * len(y)) if x and y else 0.0
+
+
 def _similarity(question: str, example: ExampleSpec) -> float:
     q, e = set(_content(skeleton(question))), set(_content(skeleton(example.question)))
     if not q or not e:
@@ -97,7 +103,8 @@ def _swap_years(sql: str, mapping: Dict[str, str]) -> Optional[str]:
     return re.sub(r"(?<!\d)(19|20)\d{2}(?!\d)", lambda m: changed.get(m.group(0), m.group(0)), sql)
 
 
-def trusted_answer(question: str) -> Optional[Tuple[ExampleSpec, str]]:
+def trusted_answer(question: str, examples: Optional[List[ExampleSpec]] = None
+                   ) -> Optional[Tuple[ExampleSpec, str]]:
     """(example, SQL) when the question asks exactly what a verified example asks.
 
     The content words must be identical and in the same order; numbers (a
@@ -108,7 +115,7 @@ def trusted_answer(question: str) -> Optional[Tuple[ExampleSpec, str]]:
     if not wanted:
         return None
     q_years, q_numbers, q_months = _literals(question)
-    for example in _examples():
+    for example in (_examples() if examples is None else examples):
         if _content(skeleton(example.question)) != wanted:
             continue
         e_years, e_numbers, e_months = _literals(example.question)

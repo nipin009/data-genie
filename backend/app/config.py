@@ -127,6 +127,8 @@ class Settings(BaseSettings):
     # descriptions, synonyms and metric formulas. Empty = semantic/default.yaml.
     # SEMANTIC_STRICT fails readiness when the layer and the database disagree.
     SEMANTIC_LAYER_PATH: str = ""
+    # Verified-example bank merged into the layer; default <layer>.examples.yaml next to it.
+    VERIFIED_EXAMPLES_PATH: str = ""
     SEMANTIC_STRICT: bool = False
     # Business time zone for "last month"/"today" and the DB session. Empty =
     # the semantic layer's time.timezone (UTC if unset).

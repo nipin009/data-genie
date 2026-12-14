@@ -1,7 +1,10 @@
 "use client";
-import { X } from "lucide-react";
+import { useState } from "react";
+import { BadgeCheck, X } from "lucide-react";
 import type { ChatMessage } from "../../lib/types";
+import { addVerifiedExample } from "../../lib/api";
 import { ms, modelName } from "../../lib/format";
+import { Button } from "../ui/Button";
 import SqlBlock from "./SqlBlock";
 import ResultTable from "./ResultTable";
 
@@ -63,7 +66,43 @@ export default function Inspector({ msg, onClose }: { msg: ChatMessage; onClose:
             <ResultTable columns={msg.columns ?? []} rows={msg.rows ?? []} pageSize={25} />
           </section>
         )}
+        {msg.sql && msg.feedbackMessageId && msg.answerSource !== "verified" && (msg.rows?.length ?? 0) > 0 && (
+          <VerifySection messageId={msg.feedbackMessageId} question={msg.question ?? ""} />
+        )}
       </div>
     </aside>
+  );
+}
+
+/** Admins confirm a correct answer: the same question is then answered from it, and similar ones learn from it. */
+function VerifySection({ messageId, question }: { messageId: string; question: string }) {
+  const [text, setText] = useState(question);
+  const [state, setState] = useState<{ kind: "idle" | "saving" | "saved" | "error"; message?: string }>({ kind: "idle" });
+  async function save() {
+    setState({ kind: "saving" });
+    try {
+      await addVerifiedExample(messageId, text.trim() || undefined);
+      setState({ kind: "saved" });
+    } catch (e) {
+      setState({ kind: "error", message: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  return (
+    <section className="rounded-lg border border-line p-3">
+      <h3 className="mb-1 font-mono text-[11px] uppercase tracking-wider text-fg-subtle">Verified example (admins)</h3>
+      <p className="mb-2 text-[12.5px] text-fg-muted">
+        If this answer is right, save its question and SQL as a verified example. It is checked first: it must run,
+        return data and stay clear of the benchmark questions.
+      </p>
+      <div className="flex gap-2">
+        <input value={text} onChange={(e) => setText(e.target.value)} maxLength={500} aria-label="Question to store"
+          className="h-8 min-w-0 flex-1 rounded-lg border border-line bg-surface-1 px-3 text-[13px] outline-none focus:border-accent/60" />
+        <Button variant="outline" onClick={save} disabled={state.kind === "saving" || state.kind === "saved"}>
+          <BadgeCheck size={14} /> {state.kind === "saved" ? "Saved" : state.kind === "saving" ? "Checking…" : "Save"}
+        </Button>
+      </div>
+      {state.kind === "error" && <p className="mt-2 text-[12.5px] text-bad">{state.message}</p>}
+      {state.kind === "saved" && <p className="mt-2 text-[12.5px] text-ok">Saved. The same question is now answered from it.</p>}
+    </section>
   );
 }

@@ -350,26 +350,52 @@ def _model(raw, tables: Dict[str, "TableSpec"]):
         raise SemanticLayerError(str(exc)) from exc
 
 
+def examples_path(path: Optional[Path] = None) -> Path:
+    """The verified-example bank next to a layer: semantic/tpcds.yaml -> semantic/tpcds.examples.yaml.
+
+    Machine-managed (app/verified_bank.py appends approved question/SQL pairs);
+    its examples are merged into the layer's and checked the same way.
+    """
+    configured = getattr(get_settings(), "VERIFIED_EXAMPLES_PATH", "") or ""
+    if configured:
+        return Path(configured)
+    path = path or _path()
+    return path.with_name(f"{path.stem}.examples.yaml")
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def load(path: Optional[Path] = None) -> SemanticLayer:
     path = path or _path()
     try:
         data = path.read_bytes()
     except OSError as exc:
         raise SemanticLayerError(f"cannot read semantic layer {path}: {exc}") from exc
-    layer = parse(yaml.safe_load(data) or {}, hashlib.sha256(data).hexdigest()[:12])
+    raw = yaml.safe_load(data) or {}
+    bank = examples_path(path)
+    extra = b""
+    if bank.exists():
+        extra = bank.read_bytes()
+        added = (yaml.safe_load(extra) or {}).get("examples") or []
+        if not isinstance(added, list):
+            raise SemanticLayerError(f"{bank}: examples must be a list")
+        raw["examples"] = list(raw.get("examples") or []) + added
+    layer = parse(raw, hashlib.sha256(data + extra).hexdigest()[:12])
     log.info("semantic layer %s (%s) loaded: %d tables, %d metrics", layer.version, layer.digest,
              len(layer.tables), len(layer.metrics))
     return layer
 
 
 def get_layer() -> SemanticLayer:
-    """Cached layer; reloaded when the file changes."""
+    """Cached layer; reloaded when the file or its example bank changes."""
     global _cached, _cached_key
     path = _path()
-    try:
-        key = (str(path), path.stat().st_mtime)
-    except OSError:
-        key = (str(path), 0.0)
+    key = (str(path), _mtime(path), _mtime(examples_path(path)))
     with _lock:
         if _cached is None or key != _cached_key:
             _cached, _cached_key = load(path), key
