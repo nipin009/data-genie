@@ -180,6 +180,8 @@ python -m pytest -q                                   # offline: uses the dg_* d
 ruff check .                                          # lint gate used in CI
 python -m scripts.run_benchmark --suite golden        # TPC-DS: 58 questions, results compared with reference SQL
 python -m scripts.run_benchmark --suite golden --provider gemini   # same set on another model
+python -m scripts.run_benchmark --suite golden --provider gemini --resume   # finish a run stopped by the quota
+python -m scripts.compare_runs before.json after.json  # paired comparison of two golden runs
 python -m scripts.run_benchmark --suite redteam       # 46 adversarial cases on TPC-DS, must be 100%
 python -m scripts.release_gate                        # tests + red-team + golden thresholds; exit 0 = may ship
 python -m scripts.load_test --levels 1,2,4,8          # capacity (run the API with RATE_LIMIT_PER_MINUTE=0)
@@ -191,7 +193,28 @@ Results go to `benchmark/results/` (git-ignored). The suite files follow the act
 - questions in eight strata: simple, join, time, ranking, multi-turn,
   ambiguous, out of scope, permission denied;
 - answers compared by result with the reference SQL, where column names may
-  differ and numbers match to 2 decimals.
+  differ and numbers match to 2 decimals. An "analytical" score also accepts
+  an answer that differs only by one NULL group row.
+
+Each case gets one of four outcomes:
+- `correct`;
+- `wrong_executed`: SQL ran and gave a wrong answer, or answered what should
+  have been declined. This is the dangerous kind, and the release gate allows
+  at most 3%;
+- `no_answer`: refused, asked to clarify, or took the wrong route without
+  running SQL;
+- `not_run`: a quota or service error that persisted after retries.
+
+A `not_run` case is left out of accuracy. A run with any `not_run` case is
+reported as incomplete and cannot pass the release gate.
+
+On a quota or service error the runner waits (35 s, then 70 s, then 105 s),
+resets the circuit breakers and retries. After 3 cases in a row fail to run
+(usually the daily quota), it stops. The results file is written after every
+case; finish a stopped run later with `--resume`. Caches are off during a run
+(`--use-cache` turns them on). To check whether a change really helped, use
+`python -m scripts.compare_runs before.json after.json`: it lists the cases
+that flipped and gives a paired McNemar p-value.
 
 Every reference answer was checked against the TPC-DS data (no ties at Top-N cut-offs). On the free Gemini tier a full run takes ~20 minutes because of the 15 requests/min limit. Extend it with real users' questions and
 with confirmed thumbs-down cases (`scripts/export_feedback_cases.py`, triaged
