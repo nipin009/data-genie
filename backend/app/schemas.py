@@ -54,6 +54,9 @@ class ChatResponse(BaseModel):
     # governed semantic model), "cached" or "generated" (written by the model).
     answer_source: Optional[str] = None
     verified_example: Optional[str] = None  # the verified example's question, when answer_source is "verified"
+    # SQL candidates compared for this answer: {candidates, agree, chosen, alternative:
+    # {source, reading, row_count, sql}} when they disagreed; None with a single candidate.
+    consensus: Optional[Dict[str, Any]] = None
 
 
 class FeedbackRequest(BaseModel):

@@ -52,6 +52,12 @@ from . import presentation
 SERVICE_ERRORS = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "deadline_exceeded", "cancelled"}
 NON_REPAIRABLE = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "deadline_exceeded",
                   "cancelled", "sensitive_output"}
+# A failing first candidate is replaced by a passing alternative only for these
+# correctness failures. Never for a security refusal (sensitive columns, writes,
+# other schemas): an alternative must not answer a narrower question in its place.
+SWAPPABLE = {"unknown_column", "unknown_table", "join_not_fk", "semantic_requirement", "semantic_fanout",
+             "parse_error", "empty_sql", "limit_invalid", "offset_invalid", "wildcard_projection",
+             "function_not_allowed", "cast_not_allowed", "execution_error", "cost_exceeded"}
 # Only these failure classes justify the (optional, costlier) escalation model.
 ESCALATION_PREFIXES = ("semantic", "execution", "cost")
 
@@ -100,6 +106,11 @@ class AgentState(TypedDict, total=False):
     trusted_question: str
     compiled_sql: str
     governed_plan: Dict[str, Any]
+    # Where the current SQL came from (verified | compiled | generated), other
+    # candidates still to compare with it, and how the comparison came out.
+    sql_source: str
+    alternatives: List[Dict[str, Any]]
+    consensus: Dict[str, Any]
 
 
 # ---- schema snapshot with TTL refresh ----
@@ -686,11 +697,12 @@ def node_generate(state: AgentState) -> AgentState:
     if state.get("trusted_sql") and not state.get("retry_count"):
         log.info("using verified example SQL for %r", state.get("trusted_question"))
         return {"sql": state["trusted_sql"], "retry_count": 0, "escalation_attempted": False,
-                "unhandled_fallback": False}
+                "unhandled_fallback": False, "sql_source": "verified", "alternatives": []}
     if state.get("compiled_sql") and not state.get("retry_count"):
         log.info("using SQL compiled from the governed plan")
         return {"sql": state["compiled_sql"], "retry_count": 0, "escalation_attempted": False,
-                "unhandled_fallback": False}
+                "unhandled_fallback": False, "sql_source": "compiled",
+                "alternatives": _alternatives(state, "compiled", state["compiled_sql"])}
     try:
         sql = generate_sql_with_llm(state["question"], state.get("schema_context", ""), state.get("history"))
     except GuardrailError as e:
@@ -698,8 +710,34 @@ def node_generate(state: AgentState) -> AgentState:
         return {"sql": "", "validation_error": e.detail, "error_code": e.code, "fatal": True,
                 "retry_count": state.get("retry_count", 0), "unhandled_fallback": False}
     log.info("generated SQL: %s", redact(sql))
-    return {"sql": sql, "retry_count": state.get("retry_count", 0),
-            "escalation_attempted": False, "unhandled_fallback": not bool(sql.strip())}
+    alternatives = _alternatives(state, "generated", sql) if sql.strip() and not state.get("retry_count") else []
+    return {"sql": sql, "retry_count": state.get("retry_count", 0), "sql_source": "generated",
+            "alternatives": alternatives, "escalation_attempted": False, "unhandled_fallback": not bool(sql.strip())}
+
+
+def _alternatives(state: AgentState, primary_source: str, primary_sql: str) -> List[Dict[str, Any]]:
+    """Model-written candidates to compare with the first one (SQL_CANDIDATES - 1 of them).
+
+    A failed call costs the request nothing: the first candidate stands alone.
+    """
+    wanted = get_settings().SQL_CANDIDATES - 1
+    if wanted <= 0 or not has_llm_runtime():
+        return []
+    seen = {" ".join(primary_sql.split()).lower()}
+    out: List[Dict[str, Any]] = []
+    for k in range(wanted):
+        try:
+            sql = generate_sql_with_llm(state["question"], state.get("schema_context", ""), state.get("history"),
+                                        variant=k + (1 if primary_source == "generated" else 0))
+        except GuardrailError as e:
+            _note(f"candidate_skipped:{e.code}")
+            break
+        key = " ".join((sql or "").split()).lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append({"sql": sql, "source": "generated"})
+            log.info("candidate SQL: %s", redact(sql))
+    return out
 
 
 def node_unhandled_fallback(state: AgentState) -> AgentState:
@@ -720,11 +758,27 @@ def node_unhandled_fallback(state: AgentState) -> AgentState:
 
 
 def node_validate(state: AgentState) -> AgentState:
-    res = _validate(state.get("sql", ""), state)
+    out = _check(state.get("sql", ""), state)
+    if (out.get("validation_error") and out.get("error_code") in SWAPPABLE and not state.get("retry_count")
+            and state.get("alternatives")):
+        # A failing first candidate is replaced by a passing alternative: no repair call.
+        for i, alt in enumerate(state["alternatives"]):
+            alt_out = _check(alt["sql"], state)
+            if not alt_out.get("validation_error"):
+                _note("candidate_swapped")
+                log.info("first candidate failed (%s); using the %s alternative", out.get("error_code"),
+                         alt["source"])
+                return {**alt_out, "sql_source": alt["source"], "alternatives": state["alternatives"][i + 1:]}
+    return out
+
+
+def _check(sql: str, state: AgentState) -> AgentState:
+    """Every check a candidate must pass before it runs; the fixed SQL when it passes."""
+    res = _validate(sql, state)
     if not res.ok:
         _note(res.code)
         return {"validation_error": res.error, "error_code": res.code}
-    sql = res.fixed_sql or state["sql"]
+    sql = res.fixed_sql or sql
     spec = _spec_from_state(state.get("query_spec"))
     if spec and res.row_detail_capped and spec.top_n and spec.top_n > (res.effective_limit or 0):
         spec.top_n = None  # the person-level cap intentionally overrides a larger Top-N
@@ -757,10 +811,14 @@ def node_validate(state: AgentState) -> AgentState:
             "row_detail_capped": res.row_detail_capped, "warnings": warnings}
 
 
-def node_execute(state: AgentState) -> AgentState:
+def _run_sql(sql: str, state: AgentState, optional: bool = False
+             ) -> Tuple[Optional[Dict[str, Any]], Optional[AgentState]]:
+    """(result, None) or (None, error state). Results are cached by SQL.
+
+    An ``optional`` query (a cross-check) runs only if a query slot is free now.
+    """
     settings = get_settings()
     snap = get_schema_snapshot()
-    sql = state["sql"]
     scope = ""
     if getattr(settings, "RESULT_CACHE_PER_PRINCIPAL", False):
         trace = current_trace()
@@ -770,19 +828,88 @@ def node_execute(state: AgentState) -> AgentState:
     out = cache.result_cache.get(key) if key else None
     if out is not None:
         _note("result_cache_hit")
-    else:
-        try:
-            out = execute_readonly_sql(sql, request_id=state.get("request_id"), check_plan=True)
-        except GuardrailError as e:
-            _note(e.code)
-            return {"validation_error": e.detail, "error_code": e.code, "done": False}
-        except Exception as e:
-            code, hint = _db_error(e)
-            log.warning("execution failed (%s): %s", code, e)
-            _note(code)
-            return {"validation_error": f"Execution error: {hint}", "error_code": code, "done": False}
-        if key:
-            cache.result_cache.set(key, out)
+        return out, None
+    try:
+        out = execute_readonly_sql(sql, request_id=state.get("request_id"), check_plan=True,
+                                   wait_for_slot=not optional)
+    except GuardrailError as e:
+        _note(e.code if not optional else f"candidate_skipped:{e.code}")
+        return None, {"validation_error": e.detail, "error_code": e.code, "done": False}
+    except Exception as e:
+        code, hint = _db_error(e)
+        log.warning("execution failed (%s): %s", code, e)
+        _note(code)
+        return None, {"validation_error": f"Execution error: {hint}", "error_code": code, "done": False}
+    if key:
+        cache.result_cache.set(key, out)
+    return out, None
+
+
+def _run_candidates(state: AgentState) -> Tuple[Dict[str, Any], List[Any], Optional[AgentState]]:
+    """Run the current SQL and its validated alternatives side by side and pick a result.
+
+    Returns (state updates, the candidates, error state when nothing ran).
+    """
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+    from .consensus import Candidate, describe_difference, select
+
+    first = Candidate(state["sql"], state.get("sql_source") or "generated", warnings=list(state.get("warnings") or []))
+    candidates = [first]
+    for alt in ([] if state.get("cached") or state.get("retry_count") else state.get("alternatives") or []):
+        checked = _check(alt["sql"], state)
+        if checked.get("validation_error"):
+            log.info("alternative candidate rejected: %s", checked.get("error_code"))
+            continue
+        candidates.append(Candidate(checked["sql"], alt["source"], warnings=list(checked.get("warnings") or [])))
+    if len(candidates) == 1:
+        out, error = _run_sql(first.sql, state)
+        first.result = out
+        return {}, candidates, error
+    with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+        futures = [pool.submit(contextvars.copy_context().run, _run_sql, c.sql, state, i > 0)
+                   for i, c in enumerate(candidates)]
+        outcomes = [f.result() for f in futures]
+    for c, (out, error) in zip(candidates, outcomes):
+        c.result = out
+        if error:
+            c.error, c.error_code = error.get("validation_error"), error.get("error_code")
+    if not any(c.ran for c in candidates):
+        return {}, candidates, outcomes[0][1]
+    if not first.ran and first.error_code not in SWAPPABLE:
+        return {}, candidates, outcomes[0][1]  # e.g. a refusal: never answered by another candidate
+    sel = select(candidates)
+    chosen = candidates[sel.chosen]
+    ran = [c for c in candidates if c.ran]
+    consensus: Dict[str, Any] = {"candidates": len(ran), "agree": sel.agree, "chosen": chosen.source,
+                                 "alternative": None}
+    if sel.agree is False:
+        winners = next(g for g in sel.groups if sel.chosen in g)
+        other = candidates[next(i for g in sel.groups if g is not winners for i in g)]
+        layer = get_layer()
+        facts = ({layer.physical(f.table) for f in layer.model.facts.values()} if layer.model is not None else ())
+        consensus["alternative"] = {"source": other.source, "row_count": len(other.result.get("rows") or []),
+                                    "reading": describe_difference(chosen.sql, other.sql, facts, sql_dialect()),
+                                    "sql": other.sql}
+        _note("candidates_disagree")
+        log.info("candidates disagree; answering with the %s one. Other reading: %s", chosen.source,
+                 consensus["alternative"]["reading"] or "(no visible difference)")
+    elif sel.agree:
+        _note("candidates_agree")
+    updates: Dict[str, Any] = {"consensus": consensus}
+    if chosen is not first:
+        _note("candidate_selected")
+        updates.update(sql=chosen.sql, sql_source=chosen.source, warnings=chosen.warnings)
+    return updates, candidates, None
+
+
+def node_execute(state: AgentState) -> AgentState:
+    updates, candidates, error = _run_candidates(state)
+    if error:
+        return error
+    state = {**state, **updates}
+    sql = state["sql"]
+    out = next(c.result for c in candidates if c.sql == sql and c.ran)
 
     restricted = restricted_result_columns(out["columns"])
     if restricted:
@@ -805,12 +932,22 @@ def node_execute(state: AgentState) -> AgentState:
                                                  "class_reason": state.get("class_reason"),
                                                  # Kept so a follow-up to a cached answer can refine its plan.
                                                  "governed_plan": state.get("governed_plan")
-                                                 if state.get("compiled_sql") and not state.get("retry_count")
-                                                 and not state.get("trusted_sql") else None})
-    return {"columns": out["columns"], "rows": rows, "row_count": len(rows),
+                                                 if _source(state) == "compiled" else None})
+    return {**updates, "columns": out["columns"], "rows": rows, "row_count": len(rows),
             "truncated": out["truncated"] or bool(state.get("row_detail_capped") and out["truncated"]),
             "chart": chart, "answer": answer, "warnings": warnings, "done": True,
             "validation_error": None, "error_code": None}
+
+
+def _source(state: Dict[str, Any]) -> Optional[str]:
+    """verified | compiled | generated for the SQL that ran; repaired SQL is always generated."""
+    if not state.get("sql"):
+        return None
+    if state.get("retry_count"):
+        return "generated"
+    if state.get("sql_source"):
+        return state["sql_source"]
+    return "verified" if state.get("trusted_sql") else "compiled" if state.get("compiled_sql") else "generated"
 
 
 def _deterministic_repair(sql: str, code: Optional[str]) -> Optional[str]:
@@ -1040,11 +1177,9 @@ def _answered_by(trace: RequestTrace) -> Optional[str]:
 
 def _result(out: Dict[str, Any], trace: RequestTrace) -> Dict[str, Any]:
     trace_data = trace.as_dict()
-    # Verified / compiled: the SQL came from a verified example or the governed
-    # compiler and was never sent back to the model for repair.
-    unrepaired = bool(out.get("sql") and not out.get("retry_count"))
-    verified = bool(out.get("trusted_sql")) and unrepaired
-    compiled = bool(out.get("compiled_sql")) and unrepaired and not verified
+    # Verified / compiled: the SQL that ran came from a verified example or the
+    # governed compiler and was never sent back to the model for repair.
+    source = _source(out)
     chart = out.get("chart", {"type": "table"})
     rows = out.get("rows", [])
     return {
@@ -1061,11 +1196,12 @@ def _result(out: Dict[str, Any], trace: RequestTrace) -> Dict[str, Any]:
         "warnings": out.get("warnings", []),
         "cached": bool(out.get("cached")),
         # Where the SQL came from: a verified example, the cache, or the model.
-        "answer_source": (("cached" if out.get("cached") else "verified" if verified
-                           else "compiled" if compiled else "generated") if out.get("sql") else None),
+        "answer_source": ("cached" if out.get("cached") else source) if source else None,
         # The governed plan behind compiled SQL; a follow-up question refines it.
-        "governed_plan": out.get("governed_plan") if compiled or out.get("cached") else None,
-        "verified_example": out.get("trusted_question") if verified and not out.get("cached") else None,
+        "governed_plan": out.get("governed_plan") if source == "compiled" or out.get("cached") else None,
+        "verified_example": out.get("trusted_question") if source == "verified" and not out.get("cached") else None,
+        # Several SQL candidates: how many ran, whether they agreed, the other reading if not.
+        "consensus": out.get("consensus"),
         "repair_count": out.get("retry_count", 0),
         "columns": out.get("columns", []),
         "rows": out.get("rows", []),

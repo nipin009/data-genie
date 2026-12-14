@@ -127,6 +127,23 @@ What makes it realistic:
   express (comparisons of periods, shares, growth, row lists) fall back to
   generated SQL. The plan is stored with the answer, so a follow-up
   ("only Books", "what about 2001") refines it.
+- **Candidates and cross-checks.** With `SQL_CANDIDATES=2`, compiled SQL is
+  cross-checked by one query written by the model. Model-written SQL gets a
+  second, independently prompted query. Verified-example answers are not
+  cross-checked. The candidates are validated, then run side by side. A
+  cross-check only takes a free query slot, so it never makes another request
+  wait. Their results are compared with the golden scorer's rules
+  (`app/result_compare.py`) and selected as follows (`app/consensus.py`):
+  - the largest agreeing group wins, then verified > compiled > generated,
+    then a non-empty result;
+  - a first candidate that fails a correctness check is replaced by a passing
+    one, with no repair call. A refusal (sensitive columns, writes) is never
+    answered by another candidate.
+
+  The response's `consensus` says how many candidates ran and whether they
+  agreed. When they disagree, it describes the other reading from its SQL,
+  for example "uses catalog sales, store sales and web sales instead of store
+  sales" or "has no filter d_year = 2002".
 
 Larger scales work the same way (`--sf 10` is about 190M rows). The demo schema
 (`dg_*` tables, `semantic/default.yaml`, `scripts/seed_db.py`) is still used by
@@ -271,6 +288,7 @@ For reviewed cases, add a read-only `reference_sql` to a benchmark question to c
 | `GUARDRAIL_MODE` | enforce | `report` logs complexity-rule hits (cartesian joins, join count, nesting, person-level caps) without blocking; security rules always enforce |
 | `RATE_LIMIT_PER_MINUTE` / `LLM_MAX_CONCURRENCY` / `DB_MAX_CONCURRENT_QUERIES` | 20 / 2 / 8 | Per-principal rate limit and global concurrency bounds |
 | `LLM_MERGED_INTENT_PLAN` | false | One structured LLM call returns intent and query plan (timed out on qwen2.5:7b; benchmark before enabling) |
+| `SQL_CANDIDATES` | 2 | SQL candidates per question, run side by side and compared; each extra one costs a model call (1 turns it off) |
 | `LLM_KEEP_ALIVE` / `LLM_NUM_CTX` / `LLM_SQL_MAX_TOKENS` | 30m / 8192 / 512 | Ollama efficiency settings |
 | `SQL_CACHE_SIZE` / `RESULT_CACHE_TTL_SECONDS` / `SCHEMA_CACHE_TTL_SECONDS` | 1000 / 300 / 600 | Validated-SQL cache, result cache and schema refresh (0 disables) |
 | `MAX_SCHEMA_CONTEXT_CHARS` / `HISTORY_MAX_TURNS` | 6000 / 4 | Prompt size budgets |
