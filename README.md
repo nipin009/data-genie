@@ -98,6 +98,15 @@ What makes it realistic:
   weekly inventory snapshots, NULL groups.
 - **A fixed "today".** `time.as_of: 2003-01-02`, so "last year" means 2002 for
   this historical data.
+- **Value synonyms.** `value_synonyms` maps everyday words to stored codes:
+  "widowed" to marital status `W`, "Texas" to state `TX`, "bachelor's degree"
+  to `4 yr Degree`. Value linking turns them into mandatory filters.
+- **Verified examples.** 33 question/SQL pairs. The closest ones by question
+  shape (years, numbers and months masked) are shown to the model. A question
+  that asks exactly what an example asks, apart from the year, is answered with
+  that example's SQL, with no model call for planning or SQL. That SQL is still
+  validated, and the response says `answer_source: "verified"`. Examples must
+  stay clear of golden questions; a test enforces it.
 
 Larger scales work the same way (`--sf 10` is about 190M rows). The demo schema
 (`dg_*` tables, `semantic/default.yaml`, `scripts/seed_db.py`) is still used by

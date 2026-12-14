@@ -24,6 +24,11 @@ _DIRECT_IDENTIFIER_COLUMNS = get_policy().direct_identifier_columns
 # scanning the table with SELECT DISTINCT.
 _LARGE_TABLE_ROWS = 50_000
 _METRIC_WORDS = {"sales", "sale", "revenue", "orders", "order", "payments", "payment", "returns", "return", "inventory", "stock"}
+# Stored values that are also everyday words ("Each" is a unit of measure, but
+# "customers in each state" is not a filter). They never bind on their own; the
+# planner can still use them when the question really means the value.
+_COMMON_WORDS = {"each", "all", "any", "none", "other", "others", "both", "every", "per", "total", "unknown", "n a",
+                 "na", "yes", "no"}
 _value_cache: Dict[Tuple[str, str, str, int], List[str]] = {}
 
 
@@ -208,6 +213,7 @@ def resolve_entities(question: str, snapshot: SchemaSnapshot, selected: Sequence
     if not question_normalized:
         return EntityResolution()
     matches: List[Tuple[int, int, str, str, str]] = []
+    spans: List[Tuple[int, int]] = []  # where exact value matches sit in the question
 
     def collect(columns: Sequence[Tuple[str, str]]) -> None:
         with readonly_session() as conn:
@@ -220,9 +226,12 @@ def resolve_entities(question: str, snapshot: SchemaSnapshot, selected: Sequence
                     if not isinstance(raw, str) or not raw.strip():
                         continue
                     normalized = _normalize(raw)
-                    if normalized in _METRIC_WORDS:
+                    if normalized in _METRIC_WORDS or normalized in _COMMON_WORDS:
                         continue
-                    if len(normalized) >= 3 and re.search(rf"(?<![a-z0-9]){re.escape(normalized)}(?![a-z0-9])", question_normalized):
+                    found = (re.search(rf"(?<![a-z0-9]){re.escape(normalized)}(?![a-z0-9])", question_normalized)
+                             if len(normalized) >= 3 else None)
+                    if found:
+                        spans.append(found.span())
                         table_terms = set(_normalize(table.removeprefix("dg_")).split())
                         column_terms = set(_normalize(column).split())
                         relevance = sum(1 for term in table_terms | column_terms if term in question_normalized.split())
@@ -237,6 +246,7 @@ def resolve_entities(question: str, snapshot: SchemaSnapshot, selected: Sequence
         if not matches:
             remaining = [name for name in snapshot.tables if name not in selected]
             collect(_candidate_columns(snapshot, remaining))
+        synonym_hits = _synonym_matches(question_normalized, snapshot, spans, max_values)
     except Exception:
         return EntityResolution()
 
@@ -259,7 +269,67 @@ def resolve_entities(question: str, snapshot: SchemaSnapshot, selected: Sequence
             table=table, column=column, source="entity_resolution",
         ))
         resolution.matched_values.append(value)
+    # A layer phrase names its column, so it is never ambiguous across columns
+    # the way a raw value can be ("male" and "married" are both stored as 'M').
+    bound = {(f.table, f.column, f.value) for f in resolution.filters}
+    for _, _, table, column, value in synonym_hits:
+        if (table, column, value) in bound:
+            continue
+        bound.add((table, column, value))
+        resolution.filters.append(FilterSpec(
+            field=f"{table}.{column}", operator="equals", value=value,
+            table=table, column=column, source="entity_resolution",
+        ))
+        resolution.matched_values.append(value)
     return resolution
+
+
+def _synonym_matches(question_normalized: str, snapshot: SchemaSnapshot, exact_spans: Sequence[Tuple[int, int]],
+                     max_values: int) -> List[Tuple[int, int, str, str, str]]:
+    """Stored values named by a phrase from the semantic layer's value_synonyms.
+
+    "widowed customers" -> customer_demographics.cd_marital_status = 'W';
+    "in Texas" -> customer_address.ca_state = 'TX'. A phrase inside an exact
+    value match does not count ("single family" is a location type, not
+    marital status 'S'); of overlapping phrases the longest wins ("West
+    Virginia" over "Virginia"). The stored value must exist in the live column.
+    """
+    from .semantic_layer import get_layer
+    layer = get_layer()
+    found: List[Tuple[int, int, int, str, str, str]] = []  # (start, end, length, table, column, value)
+    for table in snapshot.tables:
+        spec = layer.table(table)
+        if spec is None or not spec.value_synonyms:
+            continue
+        allowed = {column for _, column in _candidate_columns(snapshot, [table])}
+        for column, mapping in spec.value_synonyms.items():
+            if column not in allowed:
+                continue
+            for stored, phrases in mapping.items():
+                for phrase in phrases:
+                    norm = _normalize(phrase)
+                    if not norm:
+                        continue
+                    for hit in re.finditer(rf"(?<![a-z0-9]){re.escape(norm)}(?![a-z0-9])", question_normalized):
+                        start, end = hit.span()
+                        if any(start < e and s < end for s, e in exact_spans):
+                            continue
+                        found.append((start, end, end - start, table, column, stored))
+    kept: List[Tuple[int, int, int, str, str, str]] = []
+    for item in sorted(found, key=lambda f: -f[2]):
+        if not any(item[0] < k[1] and k[0] < item[1] for k in kept if k[2] > item[2]):
+            kept.append(item)
+    if not kept:
+        return []
+    out: List[Tuple[int, int, str, str, str]] = []
+    with readonly_session() as conn:
+        for _, _, length, table, column, stored in kept:
+            info = snapshot.tables.get(table)
+            values = _load_values(conn, table, column, max_values, info.row_count if info else -1)
+            if values and stored not in values:
+                continue  # the layer names a value this database does not hold
+            out.append((length, 1, table, column, stored))
+    return out
 
 
 def unknown_filter_values(filters: Sequence[FilterSpec], snapshot: SchemaSnapshot,

@@ -50,6 +50,9 @@ class ChatResponse(BaseModel):
     llm_calls: int = 0
     repaired: bool = False
     follow_ups: List[str] = []
+    # Where the SQL came from: "verified" (a curated example), "cached" or "generated".
+    answer_source: Optional[str] = None
+    verified_example: Optional[str] = None  # the verified example's question, when answer_source is "verified"
 
 
 class FeedbackRequest(BaseModel):

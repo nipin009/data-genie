@@ -252,6 +252,8 @@ def _to_response(cid: str, result: dict, assistant_message_id: Optional[str] = N
         llm_calls=int(result.get("llm_calls") or 0),
         repaired=bool(result.get("repaired")),
         follow_ups=result.get("follow_ups") or [],
+        answer_source=result.get("answer_source"),
+        verified_example=result.get("verified_example"),
     )
 
 

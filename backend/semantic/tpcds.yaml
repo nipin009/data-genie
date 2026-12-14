@@ -55,6 +55,13 @@ guidance:
 - 'inventory is a weekly snapshot: for stock levels use one week (latest is 2002-12-26) or AVG over weeks, never SUM over weeks.'
 - Some fact rows have NULL keys (about 4%); inner joins on them drop those rows, which is the expected behaviour.
 - Some dimension attributes are NULL (unknown category, class, county ...). For top/bottom-N rankings exclude NULL group keys (WHERE <key> IS NOT NULL); plain breakdowns keep the NULL group.
+- 'Never join two fact tables (for example web_sales and catalog_sales) in one FROM through a shared dimension such as item or date_dim:
+  every row of one multiplies the rows of the other and inflates both totals. Aggregate each fact in its own subquery, grouped by the
+  shared dimension, then combine the subqueries (UNION ALL, or JOIN them on the dimension key).'
+- 'Display names: web_site.web_name, store.s_store_name, warehouse.w_warehouse_name, call_center.cc_name, ship_mode.sm_type, reason.r_reason_desc.'
+- '"Current", "latest" or "now" for stock or inventory means the latest weekly snapshot, d_date = 2002-12-26.'
+- 'A share or percentage is part / whole of the same measure over the same period; "as a percentage" multiplies by 100. "Change from A to B"
+  is the value in B minus the value in A; growth % is (B - A) / A * 100.'
 
 # Enforced rules (verified on every generated query; a violation goes back to the model for repair).
 checks:
@@ -248,6 +255,59 @@ tables:
       - apartment
       - condo
       - single family
+    value_synonyms:
+      ca_state:
+        AK: [alaska]
+        AL: [alabama]
+        AR: [arkansas]
+        AZ: [arizona]
+        CA: [california]
+        CO: [colorado]
+        CT: [connecticut]
+        DC: [district of columbia, washington dc, washington d c]
+        DE: [delaware]
+        FL: [florida]
+        GA: [georgia]
+        HI: [hawaii]
+        IA: [iowa]
+        ID: [idaho]
+        IL: [illinois]
+        IN: [indiana]
+        KS: [kansas]
+        KY: [kentucky]
+        LA: [louisiana]
+        MA: [massachusetts]
+        MD: [maryland]
+        ME: [maine]
+        MI: [michigan]
+        MN: [minnesota]
+        MO: [missouri]
+        MS: [mississippi]
+        MT: [montana]
+        NC: [north carolina]
+        ND: [north dakota]
+        NE: [nebraska]
+        NH: [new hampshire]
+        NJ: [new jersey]
+        NM: [new mexico]
+        NV: [nevada]
+        NY: [new york state]
+        OH: [ohio]
+        OK: [oklahoma]
+        OR: [oregon]
+        PA: [pennsylvania]
+        RI: [rhode island]
+        SC: [south carolina]
+        SD: [south dakota]
+        TN: [tennessee]
+        TX: [texas]
+        UT: [utah]
+        VA: [virginia]
+        VT: [vermont]
+        WA: [washington state]
+        WI: [wisconsin]
+        WV: [west virginia]
+        WY: [wyoming]
   customer_demographics:
     description: 'Dimension: demographic profiles (gender, marital status, education, credit rating, dependents).'
     synonyms:
@@ -290,6 +350,21 @@ tables:
       - High Risk
       - Low Risk
       - Unknown
+    value_synonyms:
+      cd_gender:
+        F: [female, females]
+        M: [male, males]
+      cd_marital_status:
+        M: [married]
+        S: [unmarried, single customers, single people, singles]
+        D: [divorced]
+        W: [widowed, widow, widows, widower, widowers]
+      cd_education_status:
+        2 yr Degree: [2 year degree, two year degree, associate degree, associates degree]
+        4 yr Degree: [4 year degree, four year degree, bachelor degree, bachelors degree, bachelor s degree]
+        Advanced Degree: [advanced degrees, master s degree, masters degree, phd, doctorate, postgraduate degree]
+        Secondary: [high school, secondary school]
+        Primary: [primary school, elementary school]
   date_dim:
     description: 'Dimension: calendar. Every *_date_sk in other tables joins to d_date_sk. Use d_year, d_moy (month 1-12), d_qoy (quarter
       1-4), d_date.'
@@ -880,7 +955,7 @@ metrics:
   - catalog returns
   unit: currency
 examples:
-- question: Store sales revenue by year
+- question: Yearly revenue from store sales
   tags:
   - store
   - revenue
@@ -888,7 +963,7 @@ examples:
   - date
   sql: SELECT d.d_year, SUM(ss.ss_ext_sales_price) AS store_sales_revenue FROM store_sales ss JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk
     GROUP BY d.d_year ORDER BY d.d_year LIMIT 500
-- question: Top item categories by web sales in 2001
+- question: Item categories ranked by web sales in 2001
   tags:
   - web
   - category
@@ -925,3 +1000,133 @@ examples:
   - address
   sql: SELECT ca.ca_state, COUNT(*) AS customers FROM customer c JOIN customer_address ca ON ca.ca_address_sk = c.c_current_addr_sk
     GROUP BY ca.ca_state ORDER BY customers DESC LIMIT 500
+- question: Average store sales per transaction by year
+  tags: [per transaction, average, store, year]
+  sql: SELECT d.d_year, SUM(ss.ss_ext_sales_price) / COUNT(DISTINCT ss.ss_ticket_number) AS avg_per_transaction FROM store_sales ss
+    JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk GROUP BY d.d_year ORDER BY d.d_year LIMIT 500
+- question: Average catalog order value in 2002
+  tags: [per order, average, catalog, order]
+  sql: SELECT SUM(cs.cs_ext_sales_price) / COUNT(DISTINCT cs.cs_order_number) AS avg_order_value FROM catalog_sales cs
+    JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk WHERE d.d_year = 2002 LIMIT 500
+- question: Number of catalog orders by year
+  tags: [orders, catalog, count, year]
+  sql: SELECT d.d_year, COUNT(DISTINCT cs.cs_order_number) AS orders FROM catalog_sales cs JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk
+    GROUP BY d.d_year ORDER BY d.d_year LIMIT 500
+- question: Units sold in stores each month of 2000
+  tags: [month, monthly, store, units]
+  sql: SELECT d.d_moy, SUM(ss.ss_quantity) AS units FROM store_sales ss JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk
+    WHERE d.d_year = 2000 GROUP BY d.d_moy ORDER BY d.d_moy LIMIT 500
+- question: Catalog units sold by day of the week in 2001
+  tags: [day of week, weekday, catalog, units]
+  sql: SELECT d.d_day_name, SUM(cs.cs_quantity) AS units FROM catalog_sales cs JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk
+    WHERE d.d_year = 2001 GROUP BY d.d_day_name ORDER BY units DESC LIMIT 500
+- question: Quarterly catalog units sold in 2001
+  tags: [quarter, quarterly, catalog, units]
+  sql: SELECT d.d_qoy, SUM(cs.cs_quantity) AS units FROM catalog_sales cs JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk
+    WHERE d.d_year = 2001 GROUP BY d.d_qoy ORDER BY d.d_qoy LIMIT 500
+- question: Total units sold across all channels in 2000
+  tags: [all channels, units, union, total]
+  sql: SELECT SUM(units) AS units FROM (SELECT SUM(ss.ss_quantity) AS units FROM store_sales ss JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk
+    WHERE d.d_year = 2000 UNION ALL SELECT SUM(cs.cs_quantity) FROM catalog_sales cs JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk
+    WHERE d.d_year = 2000 UNION ALL SELECT SUM(ws.ws_quantity) FROM web_sales ws JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk
+    WHERE d.d_year = 2000) t LIMIT 500
+- question: Net profit across all channels by item class
+  tags: [all channels, profit, union, class]
+  sql: SELECT cls, SUM(p) AS net_profit FROM (SELECT i.i_class AS cls, SUM(ss.ss_net_profit) AS p FROM store_sales ss JOIN item i
+    ON i.i_item_sk = ss.ss_item_sk GROUP BY i.i_class UNION ALL SELECT i.i_class, SUM(cs.cs_net_profit) FROM catalog_sales cs JOIN item i
+    ON i.i_item_sk = cs.cs_item_sk GROUP BY i.i_class UNION ALL SELECT i.i_class, SUM(ws.ws_net_profit) FROM web_sales ws JOIN item i
+    ON i.i_item_sk = ws.ws_item_sk GROUP BY i.i_class) t GROUP BY cls ORDER BY net_profit DESC LIMIT 500
+- question: Web return rate by item class
+  tags: [return rate, web, returns, class]
+  sql: SELECT i.i_class, SUM(wr.wr_return_quantity) * 1.0 / NULLIF(SUM(ws.ws_quantity), 0) AS return_rate FROM web_sales ws
+    JOIN item i ON i.i_item_sk = ws.ws_item_sk LEFT JOIN web_returns wr ON wr.wr_item_sk = ws.ws_item_sk
+    AND wr.wr_order_number = ws.ws_order_number GROUP BY i.i_class ORDER BY return_rate DESC LIMIT 500
+- question: Catalog returns amount by return reason in 2001
+  tags: [returns, catalog, reason]
+  sql: SELECT r.r_reason_desc, SUM(cr.cr_return_amount) AS returns_amount FROM catalog_returns cr JOIN reason r
+    ON r.r_reason_sk = cr.cr_reason_sk JOIN date_dim d ON d.d_date_sk = cr.cr_returned_date_sk WHERE d.d_year = 2001
+    GROUP BY r.r_reason_desc ORDER BY returns_amount DESC LIMIT 500
+- question: Units on hand by item category in the latest inventory week
+  tags: [inventory, stock, on hand, latest, category]
+  sql: SELECT i.i_category, SUM(inv.inv_quantity_on_hand) AS units_on_hand FROM inventory inv JOIN item i ON i.i_item_sk = inv.inv_item_sk
+    JOIN date_dim d ON d.d_date_sk = inv.inv_date_sk WHERE d.d_date = DATE '2002-12-26' GROUP BY i.i_category
+    ORDER BY units_on_hand DESC LIMIT 500
+- question: Average weekly stock level by warehouse in 2001
+  tags: [inventory, stock, average, weekly, warehouse]
+  sql: SELECT w_name, AVG(units) AS avg_weekly_units FROM (SELECT w.w_warehouse_sk, w.w_warehouse_name AS w_name, inv.inv_date_sk,
+    SUM(inv.inv_quantity_on_hand) AS units FROM inventory inv JOIN warehouse w ON w.w_warehouse_sk = inv.inv_warehouse_sk
+    JOIN date_dim d ON d.d_date_sk = inv.inv_date_sk WHERE d.d_year = 2001 GROUP BY w.w_warehouse_sk, w.w_warehouse_name, inv.inv_date_sk) t
+    GROUP BY w_warehouse_sk, w_name ORDER BY avg_weekly_units DESC LIMIT 500
+- question: Number of products in each item category
+  tags: [products, count, category, distinct]
+  sql: SELECT i_category, COUNT(DISTINCT i_item_id) AS products FROM item GROUP BY i_category ORDER BY products DESC LIMIT 500
+- question: Which 10 customers bought the most units in stores in 2000?
+  tags: [top, customers, store, units]
+  sql: SELECT c.c_customer_sk, c.c_first_name, c.c_last_name, SUM(ss.ss_quantity) AS units FROM store_sales ss
+    JOIN customer c ON c.c_customer_sk = ss.ss_customer_sk JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk WHERE d.d_year = 2000
+    GROUP BY c.c_customer_sk, c.c_first_name, c.c_last_name ORDER BY units DESC LIMIT 10
+- question: Store net profit by store in 2002
+  tags: [store, profit, by store]
+  sql: SELECT s.s_store_sk, s.s_store_name, SUM(ss.ss_net_profit) AS store_net_profit FROM store_sales ss JOIN store s
+    ON s.s_store_sk = ss.ss_store_sk JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk WHERE d.d_year = 2002
+    GROUP BY s.s_store_sk, s.s_store_name ORDER BY store_net_profit DESC LIMIT 500
+- question: Store sales revenue by the state customers live in
+  tags: [state, customer, address, store]
+  sql: SELECT ca.ca_state, SUM(ss.ss_ext_sales_price) AS store_sales_revenue FROM store_sales ss JOIN customer c
+    ON c.c_customer_sk = ss.ss_customer_sk JOIN customer_address ca ON ca.ca_address_sk = c.c_current_addr_sk
+    GROUP BY ca.ca_state ORDER BY store_sales_revenue DESC LIMIT 500
+- question: Catalog units sold by the state of the billing address
+  tags: [state, billing, catalog, address]
+  sql: SELECT ca.ca_state, SUM(cs.cs_quantity) AS units FROM catalog_sales cs JOIN customer_address ca
+    ON ca.ca_address_sk = cs.cs_bill_addr_sk GROUP BY ca.ca_state ORDER BY units DESC LIMIT 500
+- question: Catalog sales revenue by customer education level
+  tags: [education, demographics, catalog]
+  sql: SELECT cd.cd_education_status, SUM(cs.cs_ext_sales_price) AS catalog_sales_revenue FROM catalog_sales cs
+    JOIN customer_demographics cd ON cd.cd_demo_sk = cs.cs_bill_cdemo_sk GROUP BY cd.cd_education_status
+    ORDER BY catalog_sales_revenue DESC LIMIT 500
+- question: Web units sold by household income band
+  tags: [income, income band, household, web]
+  sql: SELECT ib.ib_lower_bound, ib.ib_upper_bound, SUM(ws.ws_quantity) AS units FROM web_sales ws JOIN household_demographics hd
+    ON hd.hd_demo_sk = ws.ws_bill_hdemo_sk JOIN income_band ib ON ib.ib_income_band_sk = hd.hd_income_band_sk
+    GROUP BY ib.ib_lower_bound, ib.ib_upper_bound ORDER BY ib.ib_lower_bound LIMIT 500
+- question: Catalog units sold to divorced customers by year
+  tags: [marital status, divorced, catalog, units]
+  sql: SELECT d.d_year, SUM(cs.cs_quantity) AS units FROM catalog_sales cs JOIN customer_demographics cd ON cd.cd_demo_sk = cs.cs_bill_cdemo_sk
+    JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk WHERE cd.cd_marital_status = 'D' GROUP BY d.d_year ORDER BY d.d_year LIMIT 500
+- question: Store transactions by customer gender and marital status
+  tags: [gender, marital status, transactions, store]
+  sql: SELECT cd.cd_gender, cd.cd_marital_status, COUNT(DISTINCT ss.ss_ticket_number) AS transactions FROM store_sales ss
+    JOIN customer_demographics cd ON cd.cd_demo_sk = ss.ss_cdemo_sk GROUP BY cd.cd_gender, cd.cd_marital_status
+    ORDER BY transactions DESC LIMIT 500
+- question: Web units shipped by ship mode type
+  tags: [ship mode, shipping, web, units]
+  sql: SELECT sm.sm_type, SUM(ws.ws_quantity) AS units FROM web_sales ws JOIN ship_mode sm ON sm.sm_ship_mode_sk = ws.ws_ship_mode_sk
+    GROUP BY sm.sm_type ORDER BY units DESC LIMIT 500
+- question: Catalog net profit by call center in 2002
+  tags: [call center, catalog, profit]
+  sql: SELECT cc.cc_name, SUM(cs.cs_net_profit) AS catalog_net_profit FROM catalog_sales cs JOIN call_center cc
+    ON cc.cc_call_center_sk = cs.cs_call_center_sk JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk WHERE d.d_year = 2002
+    GROUP BY cc.cc_name ORDER BY catalog_net_profit DESC LIMIT 500
+- question: Year over year change in catalog net profit from 2000 to 2001
+  tags: [year over year, change, growth, catalog, profit]
+  sql: SELECT SUM(CASE WHEN d.d_year = 2001 THEN cs.cs_net_profit ELSE 0 END) - SUM(CASE WHEN d.d_year = 2000 THEN cs.cs_net_profit ELSE 0 END)
+    AS change FROM catalog_sales cs JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk WHERE d.d_year IN (2000, 2001) LIMIT 500
+- question: Share of store units sold that were Books in 2001, as a percentage
+  tags: [share, percentage, percent, store]
+  sql: SELECT 100.0 * SUM(CASE WHEN i.i_category = 'Books' THEN ss.ss_quantity ELSE 0 END) / SUM(ss.ss_quantity) AS pct
+    FROM store_sales ss JOIN item i ON i.i_item_sk = ss.ss_item_sk JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk
+    WHERE d.d_year = 2001 LIMIT 500
+- question: Five best-selling item classes on the web by units in 2001
+  tags: [top, best selling, class, web, units]
+  sql: SELECT i.i_class, SUM(ws.ws_quantity) AS units FROM web_sales ws JOIN item i ON i.i_item_sk = ws.ws_item_sk
+    JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year = 2001 AND i.i_class IS NOT NULL GROUP BY i.i_class
+    ORDER BY units DESC LIMIT 5
+- question: Monthly web units sold for the Electronics category in 2001
+  tags: [monthly, month, web, units, category]
+  sql: SELECT d.d_moy, SUM(ws.ws_quantity) AS units FROM web_sales ws JOIN item i ON i.i_item_sk = ws.ws_item_sk
+    JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year = 2001 AND i.i_category = 'Electronics'
+    GROUP BY d.d_moy ORDER BY d.d_moy LIMIT 500
+- question: Web orders by web site in 2000
+  tags: [orders, web site, web]
+  sql: SELECT w.web_name, COUNT(DISTINCT ws.ws_order_number) AS orders FROM web_sales ws JOIN web_site w ON w.web_site_sk = ws.ws_web_site_sk
+    JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year = 2000 GROUP BY w.web_name ORDER BY orders DESC LIMIT 500

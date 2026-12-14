@@ -43,6 +43,9 @@ class TableSpec:
     columns: Dict[str, str] = field(default_factory=dict)
     enums: Dict[str, List[str]] = field(default_factory=dict)
     synonyms: Tuple[str, ...] = ()
+    # column -> stored value -> phrases people use for it ("widowed" -> "W",
+    # "Texas" -> "TX"). Used by live value linking; phrases are lower case.
+    value_synonyms: Dict[str, Dict[str, Tuple[str, ...]]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -270,9 +273,21 @@ def parse(raw: dict, digest: str = "") -> SemanticLayer:
         for col in enums:
             if col not in columns:
                 raise SemanticLayerError(f"tables.{name}.enums.{col} is not a listed column")
+        value_synonyms: Dict[str, Dict[str, Tuple[str, ...]]] = {}
+        for col, mapping in (body.get("value_synonyms") or {}).items():
+            if col not in columns:
+                raise SemanticLayerError(f"tables.{name}.value_synonyms.{col} is not a listed column")
+            if not isinstance(mapping, dict):
+                raise SemanticLayerError(f"tables.{name}.value_synonyms.{col} must map stored values to phrases")
+            for stored in mapping:
+                if col in enums and str(stored) not in enums[col]:
+                    raise SemanticLayerError(
+                        f"tables.{name}.value_synonyms.{col}: {stored!r} is not one of the column's enums")
+            value_synonyms[str(col)] = {str(stored): tuple(str(p).lower() for p in _tuple(phrases))
+                                        for stored, phrases in mapping.items()}
         tables[str(name)] = TableSpec(str(name), str(body.get("description") or ""),
                                       {str(k): str(v or "") for k, v in columns.items()},
-                                      enums, _tuple(body.get("synonyms")))
+                                      enums, _tuple(body.get("synonyms")), value_synonyms)
     metrics: List[MetricSpec] = []
     seen = set()
     for item in raw.get("metrics") or []:
