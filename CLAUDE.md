@@ -19,7 +19,7 @@ Frontend: Next.js in `frontend/`. Full docs: `README.md`, ops runbooks: `docs/RU
 ```bash
 python -m pytest -q -p no:warnings     # offline, no DB or model needed
 ruff check .
-python -m scripts.run_benchmark --suite golden --provider gemini   # 58 TPC-DS questions, ~20 min on free tier
+python -m scripts.run_benchmark --suite golden --provider gemini   # 116 TPC-DS questions, ~45 min on free tier
 python -m scripts.run_benchmark --suite redteam                    # must be 100%
 python -m scripts.grants --verify --database-url "postgresql+psycopg2://$USER@/tpcds?host=/tmp"
 uvicorn app.main:app --port 8001       # API; frontend: cd frontend && npm run dev (port 3000)

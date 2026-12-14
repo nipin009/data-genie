@@ -9,6 +9,7 @@ from typing import Any, List, Optional
 
 from pydantic import BaseModel, Field
 
+from .config import get_settings
 from .guardrails.errors import GuardrailError
 from .query_spec import FilterSpec, QuerySpec, build_query_spec
 
@@ -36,9 +37,44 @@ class StructuredQueryPlan(BaseModel):
     sort_direction: Optional[str] = Field(default=None, pattern="^(asc|desc)$")
 
 
-def plan_question(question: str, schema_context: str) -> Optional[StructuredQueryPlan]:
-    """Ask the configured local model for a schema-grounded plan.
+GOVERNED_PROMPT = """
+Also fill `model` with a plan over the governed MEASURES and DIMENSIONS listed
+below, using only their ids:
+- Revenue, sales, profit or units with no channel named: the all-channel
+  measure (revenue, net_profit, units). A named channel: that channel's measure.
+- "by X", "per X", "for each X": group_by X. A named value: a filter on its
+  dimension, written as the stored value (widowed -> W, Texas -> TX).
+- Top or bottom N, or "which X had the most": group_by X with top_n N (1 for a
+  single best or worst), order desc for most/top/highest, asc for least/bottom.
+- Years are literal: resolve "last year" and similar from today's date.
+- Follow-ups: when a PREVIOUS PLAN is given and the question refines it ("now
+  only 2001", "what about catalog sales", "only the top 3"), return the whole
+  updated plan.
+- compilable=false when the question needs anything the listed measures and
+  dimensions cannot express: comparing periods or values, a share, percentage
+  or growth, a measure or dimension that is not listed, a time of day, or a
+  list of individual rows. Never approximate.
+"""
 
+
+def _governed_type(model) -> type:
+    """StructuredQueryPlan plus a ``model`` field restricted to the governed ids."""
+    cached = model._plan_type.get("query_plan")
+    if cached is None:
+        from pydantic import create_model
+        from .semantic_model import plan_type
+        cached = create_model("GovernedQueryPlan", __base__=StructuredQueryPlan,
+                              model=(Optional[plan_type(model)], None))
+        model._plan_type["query_plan"] = cached
+    return cached
+
+
+def plan_question(question: str, schema_context: str, model=None, model_context: str = "",
+                  previous: Optional[dict] = None) -> Optional[StructuredQueryPlan]:
+    """Ask the configured model for a schema-grounded plan.
+
+    With a governed semantic ``model`` the same call also returns a plan over
+    its measures and dimensions (``plan.model``), which code compiles to SQL.
     A planning failure is intentionally non-fatal: deterministic parsing and
     the downstream SQL guardrails still apply, which keeps offline operation
     and model-outage behavior safe.
@@ -47,8 +83,20 @@ def plan_question(question: str, schema_context: str) -> Optional[StructuredQuer
         from .llm import delimited, generate_structured, has_llm_runtime
         if not has_llm_runtime():
             return None
-        return generate_structured(f"Schema context:\n{schema_context}\n\n{delimited('question', question)}",
-                                   StructuredQueryPlan, system=PLANNER_SYSTEM_PROMPT, purpose="plan")
+        prompt = f"Schema context:\n{schema_context}\n\n"
+        schema, system, max_tokens = StructuredQueryPlan, PLANNER_SYSTEM_PROMPT, None
+        if model is not None:
+            # Room for the governed plan next to the usual fields: a cut-off JSON would drop the plan.
+            max_tokens = max(get_settings().LLM_PLAN_MAX_TOKENS, 1024)
+            import json
+            schema, system = _governed_type(model), PLANNER_SYSTEM_PROMPT + GOVERNED_PROMPT
+            prompt += model_context + "\n\n"
+            if previous:
+                prompt += ("PREVIOUS QUESTION AND PLAN (the question below may refine it):\n"
+                           + delimited("previous_question", previous.get("question", "")) + "\n"
+                           + json.dumps(previous.get("plan") or {}) + "\n\n")
+        return generate_structured(prompt + delimited("question", question), schema, system=system, purpose="plan",
+                                   max_tokens=max_tokens)
     except GuardrailError:
         raise
     except Exception:

@@ -400,6 +400,10 @@ tables:
       - Thursday
       - Tuesday
       - Wednesday
+    value_synonyms:
+      d_weekend:
+        Y: [weekend, weekends]
+        N: [weekday, weekdays]
   household_demographics:
     description: 'Dimension: household profiles (income band, buy potential, dependents, vehicles).'
     synonyms:
@@ -1130,3 +1134,209 @@ examples:
   tags: [orders, web site, web]
   sql: SELECT w.web_name, COUNT(DISTINCT ws.ws_order_number) AS orders FROM web_sales ws JOIN web_site w ON w.web_site_sk = ws.ws_web_site_sk
     JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year = 2000 GROUP BY w.web_name ORDER BY orders DESC LIMIT 500
+
+# Governed semantic model: the planner picks a measure, dimensions and filters
+# by these ids, and code builds the SQL (app/semantic_model.py). Each fact
+# names its join roles explicitly (catalog sales reach date_dim through the
+# sold date, not the ship date), so no join path is ever guessed. Questions the
+# model cannot express (period comparisons, shares) fall back to generated SQL.
+semantic_model:
+  facts:
+    store_sales:
+      table: store_sales
+      alias: ss
+      roles:
+        date: {column: ss_sold_date_sk, table: date_dim, key: d_date_sk}
+        item: {column: ss_item_sk, table: item, key: i_item_sk}
+        store: {column: ss_store_sk, table: store, key: s_store_sk}
+        customer: {column: ss_customer_sk, table: customer, key: c_customer_sk}
+        demographics: {column: ss_cdemo_sk, table: customer_demographics, key: cd_demo_sk}
+        household: {column: ss_hdemo_sk, table: household_demographics, key: hd_demo_sk}
+        purchase_address: {column: ss_addr_sk, table: customer_address, key: ca_address_sk}
+        promotion: {column: ss_promo_sk, table: promotion, key: p_promo_sk}
+    catalog_sales:
+      table: catalog_sales
+      alias: cs
+      roles:
+        date: {column: cs_sold_date_sk, table: date_dim, key: d_date_sk}
+        item: {column: cs_item_sk, table: item, key: i_item_sk}
+        customer: {column: cs_bill_customer_sk, table: customer, key: c_customer_sk}
+        demographics: {column: cs_bill_cdemo_sk, table: customer_demographics, key: cd_demo_sk}
+        household: {column: cs_bill_hdemo_sk, table: household_demographics, key: hd_demo_sk}
+        purchase_address: {column: cs_bill_addr_sk, table: customer_address, key: ca_address_sk}
+        call_center: {column: cs_call_center_sk, table: call_center, key: cc_call_center_sk}
+        ship_mode: {column: cs_ship_mode_sk, table: ship_mode, key: sm_ship_mode_sk}
+        warehouse: {column: cs_warehouse_sk, table: warehouse, key: w_warehouse_sk}
+        promotion: {column: cs_promo_sk, table: promotion, key: p_promo_sk}
+    web_sales:
+      table: web_sales
+      alias: ws
+      roles:
+        date: {column: ws_sold_date_sk, table: date_dim, key: d_date_sk}
+        item: {column: ws_item_sk, table: item, key: i_item_sk}
+        customer: {column: ws_bill_customer_sk, table: customer, key: c_customer_sk}
+        demographics: {column: ws_bill_cdemo_sk, table: customer_demographics, key: cd_demo_sk}
+        household: {column: ws_bill_hdemo_sk, table: household_demographics, key: hd_demo_sk}
+        purchase_address: {column: ws_bill_addr_sk, table: customer_address, key: ca_address_sk}
+        web_site: {column: ws_web_site_sk, table: web_site, key: web_site_sk}
+        ship_mode: {column: ws_ship_mode_sk, table: ship_mode, key: sm_ship_mode_sk}
+        warehouse: {column: ws_warehouse_sk, table: warehouse, key: w_warehouse_sk}
+        promotion: {column: ws_promo_sk, table: promotion, key: p_promo_sk}
+    store_returns:
+      table: store_returns
+      alias: sr
+      roles:
+        date: {column: sr_returned_date_sk, table: date_dim, key: d_date_sk}
+        item: {column: sr_item_sk, table: item, key: i_item_sk}
+        store: {column: sr_store_sk, table: store, key: s_store_sk}
+        customer: {column: sr_customer_sk, table: customer, key: c_customer_sk}
+        demographics: {column: sr_cdemo_sk, table: customer_demographics, key: cd_demo_sk}
+        household: {column: sr_hdemo_sk, table: household_demographics, key: hd_demo_sk}
+        reason: {column: sr_reason_sk, table: reason, key: r_reason_sk}
+    catalog_returns:
+      table: catalog_returns
+      alias: cr
+      roles:
+        date: {column: cr_returned_date_sk, table: date_dim, key: d_date_sk}
+        item: {column: cr_item_sk, table: item, key: i_item_sk}
+        customer: {column: cr_returning_customer_sk, table: customer, key: c_customer_sk}
+        call_center: {column: cr_call_center_sk, table: call_center, key: cc_call_center_sk}
+        ship_mode: {column: cr_ship_mode_sk, table: ship_mode, key: sm_ship_mode_sk}
+        warehouse: {column: cr_warehouse_sk, table: warehouse, key: w_warehouse_sk}
+        reason: {column: cr_reason_sk, table: reason, key: r_reason_sk}
+    web_returns:
+      table: web_returns
+      alias: wr
+      roles:
+        date: {column: wr_returned_date_sk, table: date_dim, key: d_date_sk}
+        item: {column: wr_item_sk, table: item, key: i_item_sk}
+        customer: {column: wr_returning_customer_sk, table: customer, key: c_customer_sk}
+        reason: {column: wr_reason_sk, table: reason, key: r_reason_sk}
+    # Sales lines with their returns (if any): for return rates. Returns are summed per
+    # sale line first, then joined on both keys, so a sale line is never repeated.
+    store_sales_returns:
+      table: store_sales
+      alias: ss
+      roles_from: store_sales
+      joins:
+      - LEFT JOIN (SELECT sr_item_sk, sr_ticket_number, SUM(sr_return_quantity) AS sr_return_quantity FROM store_returns GROUP BY sr_item_sk, sr_ticket_number) sr ON sr.sr_item_sk = ss.ss_item_sk AND sr.sr_ticket_number = ss.ss_ticket_number
+    catalog_sales_returns:
+      table: catalog_sales
+      alias: cs
+      roles_from: catalog_sales
+      joins:
+      - LEFT JOIN (SELECT cr_item_sk, cr_order_number, SUM(cr_return_quantity) AS cr_return_quantity FROM catalog_returns GROUP BY cr_item_sk, cr_order_number) cr ON cr.cr_item_sk = cs.cs_item_sk AND cr.cr_order_number = cs.cs_order_number
+    web_sales_returns:
+      table: web_sales
+      alias: ws
+      roles_from: web_sales
+      joins:
+      - LEFT JOIN (SELECT wr_item_sk, wr_order_number, SUM(wr_return_quantity) AS wr_return_quantity FROM web_returns GROUP BY wr_item_sk, wr_order_number) wr ON wr.wr_item_sk = ws.ws_item_sk AND wr.wr_order_number = ws.ws_order_number
+    inventory:
+      table: inventory
+      alias: inv
+      # Weekly snapshot: summed within one week, averaged across weeks.
+      snapshot: inv_date_sk
+      roles:
+        date: {column: inv_date_sk, table: date_dim, key: d_date_sk}
+        item: {column: inv_item_sk, table: item, key: i_item_sk}
+        warehouse: {column: inv_warehouse_sk, table: warehouse, key: w_warehouse_sk}
+    customers:
+      table: customer
+      alias: c
+      roles:
+        customer: {column: c_customer_sk, table: customer, key: c_customer_sk}
+        demographics: {column: c_current_cdemo_sk, table: customer_demographics, key: cd_demo_sk}
+        household: {column: c_current_hdemo_sk, table: household_demographics, key: hd_demo_sk}
+    items:
+      table: item
+      alias: it
+      roles:
+        item: {column: i_item_sk, table: item, key: i_item_sk}
+  dimensions:
+    year: {role: date, column: d_year, type: int, description: calendar year}
+    quarter: {role: date, column: d_qoy, type: int, description: 'quarter of the year, 1-4'}
+    month: {role: date, column: d_moy, type: int, description: 'month of the year, 1-12'}
+    date: {role: date, column: d_date, type: date, description: 'calendar day (YYYY-MM-DD); the latest inventory week is 2002-12-26'}
+    day_of_week: {role: date, column: d_day_name, description: Monday ... Sunday}
+    weekend: {role: date, column: d_weekend, description: 'Y on Saturday and Sunday, else N'}
+    category: {role: item, column: i_category, description: 'item category (Books, Music, Shoes ...)'}
+    class: {role: item, column: i_class, description: 'item class within a category (shirts, pants ...)'}
+    brand: {role: item, column: i_brand, description: item brand}
+    product: {role: item, column: i_product_name, description: product name}
+    color: {role: item, column: i_color, description: item color}
+    store: {role: store, column: s_store_name, key: s_store_sk, description: an individual store (names repeat across stores)}
+    store_city: {role: store, column: s_city, description: city of the store}
+    customer: {role: customer, columns: [c_first_name, c_last_name], key: c_customer_sk, description: an individual customer}
+    customer_state:
+      role: customer
+      hops: [{table: customer_address, from: c_current_addr_sk, key: ca_address_sk}]
+      column: ca_state
+      description: US state code where the customer lives now (TX, CA ...)
+    customer_city:
+      role: customer
+      hops: [{table: customer_address, from: c_current_addr_sk, key: ca_address_sk}]
+      column: ca_city
+      description: city where the customer lives now
+    customer_location_type:
+      role: customer
+      hops: [{table: customer_address, from: c_current_addr_sk, key: ca_address_sk}]
+      column: ca_location_type
+      description: type of home where the customer lives (apartment, condo, single family)
+    billing_state: {role: purchase_address, column: ca_state, description: 'US state code of the address on the sale (billing address for catalog and web)'}
+    billing_county: {role: purchase_address, column: ca_county, description: county of the address on the sale}
+    gender: {role: demographics, column: cd_gender, description: 'F or M, at purchase'}
+    marital_status: {role: demographics, column: cd_marital_status, description: 'M married, S single, D divorced, W widowed, U unknown'}
+    education: {role: demographics, column: cd_education_status, description: highest education}
+    credit_rating: {role: demographics, column: cd_credit_rating, description: credit rating}
+    buy_potential: {role: household, column: hd_buy_potential, description: 'household buy potential band (0-500 ... >10000)'}
+    income_band:
+      role: household
+      hops: [{table: income_band, from: hd_income_band_sk, key: ib_income_band_sk}]
+      columns: [ib_lower_bound, ib_upper_bound]
+      type: int
+      description: household income band (lower and upper bound)
+    call_center: {role: call_center, column: cc_name, description: call center name}
+    ship_mode: {role: ship_mode, column: sm_type, description: 'shipping type (EXPRESS, OVERNIGHT, REGULAR, NEXT DAY, TWO DAY, LIBRARY)'}
+    warehouse: {role: warehouse, column: w_warehouse_name, key: w_warehouse_sk, description: warehouse}
+    web_site: {role: web_site, column: web_name, description: web site name}
+    return_reason: {role: reason, column: r_reason_desc, description: reason given for a return}
+    promotion: {role: promotion, column: p_promo_name, description: promotion name}
+  measures:
+    store_sales_revenue: {fact: store_sales, sql: SUM(ss.ss_ext_sales_price), description: store sales revenue}
+    catalog_sales_revenue: {fact: catalog_sales, sql: SUM(cs.cs_ext_sales_price), description: catalog sales revenue}
+    web_sales_revenue: {fact: web_sales, sql: SUM(ws.ws_ext_sales_price), description: web sales revenue}
+    revenue: {sum_of: [store_sales_revenue, catalog_sales_revenue, web_sales_revenue], description: 'revenue or sales of all channels, when no channel is named'}
+    store_net_profit: {fact: store_sales, sql: SUM(ss.ss_net_profit), description: store net profit}
+    catalog_net_profit: {fact: catalog_sales, sql: SUM(cs.cs_net_profit), description: catalog net profit}
+    web_net_profit: {fact: web_sales, sql: SUM(ws.ws_net_profit), description: web net profit}
+    net_profit: {sum_of: [store_net_profit, catalog_net_profit, web_net_profit], description: net profit of all channels}
+    store_units: {fact: store_sales, sql: SUM(ss.ss_quantity), description: units sold in stores}
+    catalog_units: {fact: catalog_sales, sql: SUM(cs.cs_quantity), description: units sold through the catalog}
+    web_units: {fact: web_sales, sql: SUM(ws.ws_quantity), description: units sold on the web}
+    units: {sum_of: [store_units, catalog_units, web_units], description: units sold in all channels}
+    store_transactions: {fact: store_sales, sql: COUNT(DISTINCT ss.ss_ticket_number), additive: false, description: number of store transactions (tickets)}
+    catalog_orders: {fact: catalog_sales, sql: COUNT(DISTINCT cs.cs_order_number), additive: false, description: number of catalog orders}
+    web_orders: {fact: web_sales, sql: COUNT(DISTINCT ws.ws_order_number), additive: false, description: number of web orders}
+    store_avg_transaction_value: {fact: store_sales, sql: SUM(ss.ss_ext_sales_price) / COUNT(DISTINCT ss.ss_ticket_number), additive: false, description: average store sales per transaction}
+    catalog_avg_order_value: {fact: catalog_sales, sql: SUM(cs.cs_ext_sales_price) / COUNT(DISTINCT cs.cs_order_number), additive: false, description: average catalog order value}
+    web_avg_order_value: {fact: web_sales, sql: SUM(ws.ws_ext_sales_price) / COUNT(DISTINCT ws.ws_order_number), additive: false, description: average web order value}
+    store_returns_amount: {fact: store_returns, sql: SUM(sr.sr_return_amt), description: amount returned in stores}
+    catalog_returns_amount: {fact: catalog_returns, sql: SUM(cr.cr_return_amount), description: amount returned through the catalog}
+    web_returns_amount: {fact: web_returns, sql: SUM(wr.wr_return_amt), description: amount returned on the web}
+    returns_amount: {sum_of: [store_returns_amount, catalog_returns_amount, web_returns_amount], description: amount returned in all channels}
+    store_units_returned: {fact: store_returns, sql: SUM(sr.sr_return_quantity), description: units returned in stores}
+    catalog_units_returned: {fact: catalog_returns, sql: SUM(cr.cr_return_quantity), description: units returned through the catalog}
+    web_units_returned: {fact: web_returns, sql: SUM(wr.wr_return_quantity), description: units returned on the web}
+    store_return_count: {fact: store_returns, sql: COUNT(*), description: number of store returns}
+    catalog_return_count: {fact: catalog_returns, sql: COUNT(*), description: number of catalog returns}
+    web_return_count: {fact: web_returns, sql: COUNT(*), description: number of web returns}
+    store_returns_net_loss: {fact: store_returns, sql: SUM(sr.sr_net_loss), description: net loss on store returns}
+    catalog_returns_net_loss: {fact: catalog_returns, sql: SUM(cr.cr_net_loss), description: net loss on catalog returns}
+    web_returns_net_loss: {fact: web_returns, sql: SUM(wr.wr_net_loss), description: net loss on web returns}
+    store_return_rate: {fact: store_sales_returns, sql: 'SUM(sr.sr_return_quantity) * 1.0 / NULLIF(SUM(ss.ss_quantity), 0)', additive: false, description: units returned / units sold in stores}
+    catalog_return_rate: {fact: catalog_sales_returns, sql: 'SUM(cr.cr_return_quantity) * 1.0 / NULLIF(SUM(cs.cs_quantity), 0)', additive: false, description: units returned / units sold through the catalog}
+    web_return_rate: {fact: web_sales_returns, sql: 'SUM(wr.wr_return_quantity) * 1.0 / NULLIF(SUM(ws.ws_quantity), 0)', additive: false, description: units returned / units sold on the web}
+    units_on_hand: {fact: inventory, sql: SUM(inv.inv_quantity_on_hand), description: 'inventory units on hand: one week when a date is given, otherwise the average week'}
+    customer_count: {fact: customers, sql: COUNT(*), description: number of customers}
+    product_count: {fact: items, sql: COUNT(DISTINCT it.i_item_id), additive: false, description: number of distinct products}

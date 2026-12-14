@@ -98,6 +98,8 @@ class AgentState(TypedDict, total=False):
     unhandled_fallback: bool
     trusted_sql: str
     trusted_question: str
+    compiled_sql: str
+    governed_plan: Dict[str, Any]
 
 
 # ---- schema snapshot with TTL refresh ----
@@ -209,6 +211,69 @@ def _example_overlap(question: str) -> int:
     return sum(tag in tokens for tag in found[0].tags) if found else 0
 
 
+def _previous_model_plan(history: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    """The last compiled governed plan in this conversation, with the question it answered."""
+    turns = list(history or [])
+    for i in range(len(turns) - 1, -1, -1):
+        meta = turns[i].get("metadata") or {}
+        if turns[i].get("role") == "assistant" and meta.get("governed_plan"):
+            asked = next((t.get("content", "") for t in reversed(turns[:i]) if t.get("role") == "user"), "")
+            return {"question": asked, "plan": meta["governed_plan"]}
+    return None
+
+
+def _model_context(layer) -> str:
+    from .semantic_model import describe
+
+    def enum_values(table: str, column: str) -> List[str]:
+        spec = layer.table(table)
+        if spec is None:
+            return []
+        return list(spec.enums.get(column) or spec.value_synonyms.get(column, {}).keys())
+    today = f"Today, for this data, is {layer.time.as_of}.\n" if layer.time.as_of else ""
+    return today + describe(layer.model, enum_values)
+
+
+def _compile_governed(layer, model_plan, question: str, resolution, previous, spec, snap) -> Dict[str, Any]:
+    """Compiled SQL for a governed plan, or nothing (generation then writes the SQL).
+
+    Filter values must be backed by the conversation; text filters are added
+    to the spec so validation proves them in the SQL and an unknown value
+    ("Bookz") is caught before running, as for generated SQL.
+    """
+    from .query_spec import FilterSpec
+    from .semantic_model import NotCompilable, compile_plan, ungrounded
+    if not model_plan.compilable:
+        log.info("governed plan: not expressible, generating SQL")
+        return {}
+    reason = ungrounded(layer.model, model_plan, question, [f.value for f in resolution.filters],
+                        (previous or {}).get("plan"))
+    if reason:
+        log.info("governed plan rejected: %s", reason)
+        _note("plan_ungrounded")
+        return {}
+    required = [(layer.logical(f.table), f.column, str(f.value)) for f in resolution.filters]
+    try:
+        compiled = compile_plan(layer.model, model_plan, layer.physical, required)
+    except NotCompilable as exc:
+        log.info("governed plan not compiled: %s", exc)
+        return {}
+    known = {(f.table, f.column, str(f.value)) for f in spec.filters}
+    for table, column, values in compiled.bound:
+        dim_type = next((d.type for d in layer.model.dimensions.values()
+                         if d.table == table and d.columns == (column,)), "text")
+        if dim_type != "text":
+            continue
+        for value in values:
+            item = FilterSpec(f"{layer.physical(table)}.{column}", "equals", value, table=layer.physical(table),
+                              column=column, source="structured_plan")
+            if (item.table, item.column, str(item.value)) not in known:
+                spec.filters.append(item)
+                known.add((item.table, item.column, str(item.value)))
+    log.info("governed plan compiled: %s", model_plan.model_dump())
+    return {"compiled_sql": compiled.sql, "governed_plan": model_plan.model_dump(), "query_spec": spec.as_dict()}
+
+
 def _db_error(exc: Exception) -> Tuple[str, str]:
     """Map a database exception to (code, short hint) without SQL or bind data."""
     message = str(getattr(exc, "orig", None) or exc)
@@ -250,7 +315,7 @@ def node_cache_lookup(state: AgentState) -> AgentState:
             "selected_tables": entry["selected_tables"], "classification": "in_scope",
             "class_reason": entry.get("class_reason", "Served from validated query cache."),
             "validation_error": None, "error_code": None, "row_detail_capped": res.row_detail_capped,
-            "warnings": list(res.warnings)}
+            "warnings": list(res.warnings), "governed_plan": entry.get("governed_plan")}
 
 
 def node_classify(state: AgentState) -> AgentState:
@@ -338,15 +403,21 @@ def node_retrieve(state: AgentState) -> AgentState:
     # A question that asks exactly what a verified example asks is answered with
     # that example's SQL: no planning or generation call, same validation.
     trusted = trusted_answer(question)
+    from .semantic_layer import get_layer
+    layer = get_layer()
+    model = layer.model
+    previous = _previous_model_plan(state.get("history")) if model is not None else None
     if state.get("plan"):
         plan = StructuredQueryPlan(**state["plan"])
     elif trusted:
         log.info("planning skipped: verified example %r", trusted[0].question)
-    elif spec_is_complete(build_query_spec(question)) and _example_overlap(question) >= 2:
+    elif model is None and spec_is_complete(build_query_spec(question)) and _example_overlap(question) >= 2:
         log.info("planning skipped: deterministic spec is complete")
     else:
         try:
-            plan = plan_question(question, schema_context)
+            plan = plan_question(question, schema_context, model=model,
+                                 model_context=_model_context(layer) if model is not None else "",
+                                 previous=previous)
         except GuardrailError as e:
             _note(e.code)
     spec = build_planned_query_spec(question, plan)
@@ -379,6 +450,8 @@ def node_retrieve(state: AgentState) -> AgentState:
     out: AgentState = {"schema_context": ctx, "selected_tables": retrieved["selected"], "query_spec": spec.as_dict()}
     if trusted:
         out["trusted_sql"], out["trusted_question"] = trusted[1], trusted[0].question
+    elif model is not None and getattr(plan, "model", None) is not None:
+        out.update(_compile_governed(layer, plan.model, question, resolution, previous, spec, snap))
     gap = _date_coverage_gap(spec)
     if gap:
         _note("date_out_of_range")
@@ -614,6 +687,10 @@ def node_generate(state: AgentState) -> AgentState:
         log.info("using verified example SQL for %r", state.get("trusted_question"))
         return {"sql": state["trusted_sql"], "retry_count": 0, "escalation_attempted": False,
                 "unhandled_fallback": False}
+    if state.get("compiled_sql") and not state.get("retry_count"):
+        log.info("using SQL compiled from the governed plan")
+        return {"sql": state["compiled_sql"], "retry_count": 0, "escalation_attempted": False,
+                "unhandled_fallback": False}
     try:
         sql = generate_sql_with_llm(state["question"], state.get("schema_context", ""), state.get("history"))
     except GuardrailError as e:
@@ -725,7 +802,11 @@ def node_execute(state: AgentState) -> AgentState:
     if state.get("cache_key") and not state.get("cached"):
         cache.sql_cache.set(state["cache_key"], {"sql": sql, "query_spec": state.get("query_spec") or {},
                                                  "selected_tables": state.get("selected_tables") or [],
-                                                 "class_reason": state.get("class_reason")})
+                                                 "class_reason": state.get("class_reason"),
+                                                 # Kept so a follow-up to a cached answer can refine its plan.
+                                                 "governed_plan": state.get("governed_plan")
+                                                 if state.get("compiled_sql") and not state.get("retry_count")
+                                                 and not state.get("trusted_sql") else None})
     return {"columns": out["columns"], "rows": rows, "row_count": len(rows),
             "truncated": out["truncated"] or bool(state.get("row_detail_capped") and out["truncated"]),
             "chart": chart, "answer": answer, "warnings": warnings, "done": True,
@@ -959,8 +1040,11 @@ def _answered_by(trace: RequestTrace) -> Optional[str]:
 
 def _result(out: Dict[str, Any], trace: RequestTrace) -> Dict[str, Any]:
     trace_data = trace.as_dict()
-    # Verified: the SQL is a verified example's, never sent back to the model for repair.
-    verified = bool(out.get("trusted_sql") and out.get("sql") and not out.get("retry_count"))
+    # Verified / compiled: the SQL came from a verified example or the governed
+    # compiler and was never sent back to the model for repair.
+    unrepaired = bool(out.get("sql") and not out.get("retry_count"))
+    verified = bool(out.get("trusted_sql")) and unrepaired
+    compiled = bool(out.get("compiled_sql")) and unrepaired and not verified
     chart = out.get("chart", {"type": "table"})
     rows = out.get("rows", [])
     return {
@@ -977,8 +1061,10 @@ def _result(out: Dict[str, Any], trace: RequestTrace) -> Dict[str, Any]:
         "warnings": out.get("warnings", []),
         "cached": bool(out.get("cached")),
         # Where the SQL came from: a verified example, the cache, or the model.
-        "answer_source": (("cached" if out.get("cached") else "verified" if verified else "generated")
-                          if out.get("sql") else None),
+        "answer_source": (("cached" if out.get("cached") else "verified" if verified
+                           else "compiled" if compiled else "generated") if out.get("sql") else None),
+        # The governed plan behind compiled SQL; a follow-up question refines it.
+        "governed_plan": out.get("governed_plan") if compiled or out.get("cached") else None,
         "verified_example": out.get("trusted_question") if verified and not out.get("cached") else None,
         "repair_count": out.get("retry_count", 0),
         "columns": out.get("columns", []),

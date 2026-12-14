@@ -107,13 +107,33 @@ What makes it realistic:
   that example's SQL, with no model call for planning or SQL. That SQL is still
   validated, and the response says `answer_source: "verified"`. Examples must
   stay clear of golden questions; a test enforces it.
+- **Governed semantic model.** The `semantic_model` section declares 12 facts,
+  31 dimensions and 37 measures (`app/semantic_model.py`). Each fact names its
+  join roles: catalog sales reach the calendar through the sold date and the
+  customer through the billing columns. The one planning call also returns a
+  plan over these ids, such as `{measures: [revenue], group_by: [category],
+  filters: [year = 2002], top_n: 5}`. Code then writes the SQL:
+  - all-channel measures are a UNION ALL of per-channel aggregates, never a
+    join of two facts;
+  - stores, customers and warehouses are grouped by key and shown by name;
+  - rankings leave out NULL groups;
+  - inventory is summed per week and averaged across weeks, unless one week
+    is named.
+
+  Every filter value must come from the question, value linking or the
+  previous plan of a follow-up; the planner cannot add filters of its own.
+  The compiled SQL goes through the same validation as generated SQL, and the
+  response says `answer_source: "compiled"`. Questions the model cannot
+  express (comparisons of periods, shares, growth, row lists) fall back to
+  generated SQL. The plan is stored with the answer, so a follow-up
+  ("only Books", "what about 2001") refines it.
 
 Larger scales work the same way (`--sf 10` is about 190M rows). The demo schema
 (`dg_*` tables, `semantic/default.yaml`, `scripts/seed_db.py`) is still used by
 the unit tests and CI.
 
 The evaluation sets for TPC-DS:
-- `benchmark/golden.yaml`: 58 cases with reference SQL;
+- `benchmark/golden.yaml`: 116 cases with reference SQL;
 - `benchmark/redteam_tpcds.yaml`: 46 attacks.
 
 The runners pick each suite by the active layer. The demo schema's sets are
