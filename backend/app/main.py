@@ -254,6 +254,7 @@ def _to_response(cid: str, result: dict, assistant_message_id: Optional[str] = N
         follow_ups=result.get("follow_ups") or [],
         answer_source=result.get("answer_source"),
         verified_example=result.get("verified_example"),
+        consensus=result.get("consensus"),
     )
 
 
