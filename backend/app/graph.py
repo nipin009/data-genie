@@ -26,7 +26,7 @@ from .classifier import classify, _is_explicit_metadata_request
 from .config import get_settings
 from .db import execute_readonly_sql, get_engine, sql_dialect
 from .entity_resolution import bind_planned_filters, resolve_entities, unknown_filter_values
-from .example_bank import examples_context, retrieve_examples
+from .example_bank import examples_context, retrieve_examples, trusted_answer
 from .guardrails.fanout import check_fanout
 from .guardrails.scope import data_domains, is_grounded, schema_vocabulary
 from .guardrails.errors import GuardrailError, public_message
@@ -96,6 +96,8 @@ class AgentState(TypedDict, total=False):
     answer: str
     done: bool
     unhandled_fallback: bool
+    trusted_sql: str
+    trusted_question: str
 
 
 # ---- schema snapshot with TTL refresh ----
@@ -333,8 +335,13 @@ def node_retrieve(state: AgentState) -> AgentState:
     # questions skip planning; otherwise ask the planner. Every path degrades
     # safely to deterministic parsing when no model is available.
     plan: Optional[StructuredQueryPlan] = None
+    # A question that asks exactly what a verified example asks is answered with
+    # that example's SQL: no planning or generation call, same validation.
+    trusted = trusted_answer(question)
     if state.get("plan"):
         plan = StructuredQueryPlan(**state["plan"])
+    elif trusted:
+        log.info("planning skipped: verified example %r", trusted[0].question)
     elif spec_is_complete(build_query_spec(question)) and _example_overlap(question) >= 2:
         log.info("planning skipped: deterministic spec is complete")
     else:
@@ -370,6 +377,8 @@ def node_retrieve(state: AgentState) -> AgentState:
                                         settings.MAX_SCHEMA_CONTEXT_CHARS)
     ctx = schema_context + "\n" + resolution.render() + "\n" + examples_context(question) + "\n" + spec.render()
     out: AgentState = {"schema_context": ctx, "selected_tables": retrieved["selected"], "query_spec": spec.as_dict()}
+    if trusted:
+        out["trusted_sql"], out["trusted_question"] = trusted[1], trusted[0].question
     gap = _date_coverage_gap(spec)
     if gap:
         _note("date_out_of_range")
@@ -601,6 +610,10 @@ def node_assistant_info(state: AgentState) -> AgentState:
 
 
 def node_generate(state: AgentState) -> AgentState:
+    if state.get("trusted_sql") and not state.get("retry_count"):
+        log.info("using verified example SQL for %r", state.get("trusted_question"))
+        return {"sql": state["trusted_sql"], "retry_count": 0, "escalation_attempted": False,
+                "unhandled_fallback": False}
     try:
         sql = generate_sql_with_llm(state["question"], state.get("schema_context", ""), state.get("history"))
     except GuardrailError as e:
@@ -946,6 +959,8 @@ def _answered_by(trace: RequestTrace) -> Optional[str]:
 
 def _result(out: Dict[str, Any], trace: RequestTrace) -> Dict[str, Any]:
     trace_data = trace.as_dict()
+    # Verified: the SQL is a verified example's, never sent back to the model for repair.
+    verified = bool(out.get("trusted_sql") and out.get("sql") and not out.get("retry_count"))
     chart = out.get("chart", {"type": "table"})
     rows = out.get("rows", [])
     return {
@@ -961,6 +976,10 @@ def _result(out: Dict[str, Any], trace: RequestTrace) -> Dict[str, Any]:
         "error_code": out.get("error_code"),
         "warnings": out.get("warnings", []),
         "cached": bool(out.get("cached")),
+        # Where the SQL came from: a verified example, the cache, or the model.
+        "answer_source": (("cached" if out.get("cached") else "verified" if verified else "generated")
+                          if out.get("sql") else None),
+        "verified_example": out.get("trusted_question") if verified and not out.get("cached") else None,
         "repair_count": out.get("retry_count", 0),
         "columns": out.get("columns", []),
         "rows": out.get("rows", []),

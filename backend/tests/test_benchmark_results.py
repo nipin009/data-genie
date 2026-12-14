@@ -240,16 +240,25 @@ def test_every_golden_category_is_scored():
             assert case.get("reference_sql") or case.get("expect_class"), (path, case["id"])
 
 
-def test_golden_questions_are_not_semantic_layer_examples():
-    import re
+def test_golden_questions_are_not_semantic_layer_examples(monkeypatch):
+    """Examples teach patterns; they must not be the answer key.
 
-    def norm(text):
-        return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+    No example may be close to a golden question (skeleton similarity, years,
+    numbers and months masked), and no golden question may get a trusted answer.
+    """
+    import math
+
+    from app.example_bank import _content, skeleton, trusted_answer
+    from app.semantic_layer import ExampleSpec
+
+    def sim(a, b):
+        x, y = set(_content(skeleton(a))), set(_content(skeleton(b)))
+        return len(x & y) / math.sqrt(len(x) * len(y)) if x and y else 0.0
     for golden, layer in (("benchmark/golden.yaml", "semantic/tpcds.yaml"),
                           ("benchmark/golden_demo.yaml", "semantic/default.yaml")):
-        examples = {norm(e["question"]) for e in _yaml(layer).get("examples") or []}
+        examples = [ExampleSpec(e["question"], e["sql"]) for e in _yaml(layer).get("examples") or []]
+        monkeypatch.setattr("app.example_bank._examples", lambda examples=examples: examples)
         for case in _yaml(golden)["questions"]:
-            for text in [case["question"], *(case.get("history") or [])]:
-                if case.get("history") and text in case["history"]:
-                    continue  # earlier turns only set up the conversation
-                assert norm(text) not in examples, (golden, case["id"], text)
+            for example in examples:
+                assert sim(case["question"], example.question) < 0.75, (golden, case["id"], example.question)
+            assert trusted_answer(case["question"]) is None, (golden, case["id"])
