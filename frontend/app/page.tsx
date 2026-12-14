@@ -36,6 +36,12 @@ function fromPayload(r: Partial<ChatResponsePayload> & { repair_count?: number; 
     followUps: r.follow_ups ?? [],
     requestId: r.request_id,
     warnings: r.warnings ?? [],
+    answerSource: r.answer_source ?? null,
+    verifiedExample: r.verified_example ?? null,
+    consensus: r.consensus ?? null,
+    checks: r.checks ?? [],
+    assumptions: r.assumptions ?? [],
+    confidence: r.confidence ?? null,
     ...(r.steps?.length ? { steps: r.steps } : {}),
   };
 }

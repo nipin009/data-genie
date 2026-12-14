@@ -144,6 +144,27 @@ What makes it realistic:
   agreed. When they disagree, it describes the other reading from its SQL,
   for example "uses catalog sales, store sales and web sales instead of store
   sales" or "has no filter d_year = 2002".
+- **Checks after execution** (`app/answer_checks.py`, no model calls):
+  - An empty result (or a total over nothing) is diagnosed. Each filter is
+    dropped in turn and the query run again on a free query slot, so the
+    answer can say "No data matches year = 2010; without that filter there
+    would be a result."
+  - Impossible values are flagged: shares above 100%, negative counts. So is a
+    ranking with fewer groups than asked for.
+  - The response lists the `assumptions` the answer took, for example:
+    - "Dates are relative to 2003-01-02";
+    - "Revenue adds up catalog sales, store sales and web sales";
+    - "All dates in the data are included, since no period was named";
+    - "Read as marital status = W";
+    - inventory averaged across weeks;
+    - NULL groups left out of rankings.
+  - A `confidence` level (high/medium/low, with reasons) comes from the SQL's
+    source, whether candidates agreed, repairs and the checks.
+
+  The chat UI shows these under each answer: source and confidence badges, the
+  other reading when candidates disagreed, and a folded list of assumptions.
+  With `ALLOW_SQL_PREVIEW=false`, no SQL is returned, the other candidate's SQL
+  included, and the history endpoint now hides stored SQL too.
 
 Larger scales work the same way (`--sf 10` is about 190M rows). The demo schema
 (`dg_*` tables, `semantic/default.yaml`, `scripts/seed_db.py`) is still used by

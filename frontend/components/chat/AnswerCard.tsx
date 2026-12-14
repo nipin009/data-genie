@@ -7,6 +7,7 @@ import Pipeline from "./Pipeline";
 import SqlBlock from "./SqlBlock";
 import ResultView from "./ResultView";
 import Markdown from "./Markdown";
+import TrustPanel from "./TrustPanel";
 import { Badge, Button } from "../ui/Button";
 
 const REFUSALS = new Set(["unsupported", "unrelated"]);
@@ -91,6 +92,8 @@ export default function AnswerCard({ msg, models, onFeedback, onFollowUp, onRetr
             <div className="prose-answer text-[14.5px] text-fg"><Markdown text={msg.content} /></div>
           )
         )}
+
+        {!live && msg.status === "done" && msg.sql && !isRefusal && <TrustPanel msg={msg} />}
 
         {msg.classification === "ambiguous" && (msg.clarificationQuestions?.length ?? 0) > 0 && (
           <div className="rounded-xl border border-accent/30 bg-accent/5 px-4 py-3">

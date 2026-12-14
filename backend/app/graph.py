@@ -111,6 +111,10 @@ class AgentState(TypedDict, total=False):
     sql_source: str
     alternatives: List[Dict[str, Any]]
     consensus: Dict[str, Any]
+    # After execution: checks on the result, assumptions taken, overall confidence.
+    checks: List[Dict[str, str]]
+    assumptions: List[str]
+    confidence: Dict[str, Any]
 
 
 # ---- schema snapshot with TTL refresh ----
@@ -923,9 +927,19 @@ def node_execute(state: AgentState) -> AgentState:
         _note("small_cells_suppressed")
         warnings.append(f"small_cells_suppressed:{suppressed}")
     chart = choose_chart(out["columns"], rows, state["question"])
-    answer = summarize_with_llm(state["question"], out["columns"], rows, chart)
-    if not rows:
+    from .answer_checks import is_empty, result_checks
+    empty = is_empty(rows)
+    if empty:
         answer = grounded_answer(state["question"], out["columns"], rows, chart)
+    else:
+        answer = summarize_with_llm(state["question"], out["columns"], rows, chart)
+    spec = _spec_from_state(state.get("query_spec"))
+    checks = result_checks(out["columns"], rows, spec.top_n if spec else None)
+    if empty:
+        diagnosis = _diagnose_empty(state, sql)
+        checks += [{"code": "empty_diagnosis", "message": d} for d in diagnosis]
+        if diagnosis:
+            answer = f"{answer} {' '.join(diagnosis)}"
     if state.get("cache_key") and not state.get("cached"):
         cache.sql_cache.set(state["cache_key"], {"sql": sql, "query_spec": state.get("query_spec") or {},
                                                  "selected_tables": state.get("selected_tables") or [],
@@ -933,10 +947,70 @@ def node_execute(state: AgentState) -> AgentState:
                                                  # Kept so a follow-up to a cached answer can refine its plan.
                                                  "governed_plan": state.get("governed_plan")
                                                  if _source(state) == "compiled" else None})
+    from .answer_checks import confidence
+    source = "cached" if state.get("cached") else _source(state)
     return {**updates, "columns": out["columns"], "rows": rows, "row_count": len(rows),
             "truncated": out["truncated"] or bool(state.get("row_detail_capped") and out["truncated"]),
             "chart": chart, "answer": answer, "warnings": warnings, "done": True,
-            "validation_error": None, "error_code": None}
+            "validation_error": None, "error_code": None,
+            "checks": checks, "assumptions": _assumptions(state, sql),
+            "confidence": confidence(source, state.get("consensus"), bool(state.get("retry_count")), checks, empty)}
+
+
+def _dimension_names() -> Dict[str, str]:
+    """column -> governed dimension name (d_year -> year), for readable messages."""
+    model = get_layer().model
+    if model is None:
+        return {}
+    return {d.columns[0].lower(): d.name.replace("_", " ") for d in model.dimensions.values() if len(d.columns) == 1}
+
+
+def _diagnose_empty(state: AgentState, sql: str) -> List[str]:
+    from .answer_checks import diagnose_empty
+
+    def rows(query: str) -> Optional[List[Dict[str, Any]]]:
+        out, error = _run_sql(query, state, optional=True)
+        return None if error or not out else list(out.get("rows") or [])
+    try:
+        return diagnose_empty(sql, rows, _dimension_names(), sql_dialect())
+    except Exception as exc:  # a diagnosis must never cost the answer
+        log.warning("empty-result diagnosis failed: %s", exc)
+        return []
+
+
+def _assumptions(state: AgentState, sql: str) -> List[str]:
+    from .answer_checks import assumptions
+    from .consensus import read_sql
+    try:
+        layer = get_layer()
+        model = layer.model
+        reading = read_sql(sql, sql_dialect())
+        filters = sorted(reading.filters) if reading else []
+        tables = reading.tables if reading else set()
+        if model is not None:
+            date_columns = [c for d in model.dimensions.values() if d.role == "date" for c in d.columns]
+            facts = {layer.physical(f.table).lower() for f in model.facts.values() if "date" in f.roles}
+            uses_fact = bool(tables & facts)
+        else:
+            default = layer.default_time()
+            date_columns = [default[1]] if default else []
+            uses_fact = bool(default and default[0].lower() in tables)
+        names = _dimension_names()
+        spec = _spec_from_state(state.get("query_spec"))
+        values = [(names.get(f.column.lower(), f.column.replace("_", " ")), str(f.value))
+                  for f in (spec.filters if spec else []) if f.column and f.value is not None
+                  and f.operator == "equals"]
+        plan = state.get("governed_plan") if _source(state) == "compiled" else None
+        for f in (plan or {}).get("filters") or []:
+            if f.get("operator", "equals") in ("equals", "in"):
+                label = f.get("dimension", "").replace("_", " ")
+                values += [(label, str(v)) for v in f.get("values") or [] if (label, str(v)) not in values]
+        out = assumptions(state.get("question", ""), layer.time.as_of or None, plan, model, filters, date_columns,
+                          uses_fact, values)
+        return list(dict.fromkeys(out))
+    except Exception as exc:
+        log.warning("assumptions failed: %s", exc)
+        return []
 
 
 def _source(state: Dict[str, Any]) -> Optional[str]:
@@ -1202,6 +1276,9 @@ def _result(out: Dict[str, Any], trace: RequestTrace) -> Dict[str, Any]:
         "verified_example": out.get("trusted_question") if source == "verified" and not out.get("cached") else None,
         # Several SQL candidates: how many ran, whether they agreed, the other reading if not.
         "consensus": out.get("consensus"),
+        "checks": out.get("checks") or [],
+        "assumptions": out.get("assumptions") or [],
+        "confidence": out.get("confidence"),
         "repair_count": out.get("retry_count", 0),
         "columns": out.get("columns", []),
         "rows": out.get("rows", []),
