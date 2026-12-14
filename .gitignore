@@ -17,3 +17,6 @@ backend/benchmark/results/
 
 # TypeScript incremental build cache
 *.tsbuildinfo
+# Feedback exports hold real users' questions and comments: review them, never commit them
+backend/benchmark/feedback_candidates.yaml
+backend/benchmark/example_candidates.yaml

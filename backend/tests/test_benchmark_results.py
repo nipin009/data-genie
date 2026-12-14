@@ -1,3 +1,5 @@
+import os
+
 from scripts.run_benchmark import compare_results
 
 
@@ -256,7 +258,9 @@ def test_golden_questions_are_not_semantic_layer_examples(monkeypatch):
         return len(x & y) / math.sqrt(len(x) * len(y)) if x and y else 0.0
     for golden, layer in (("benchmark/golden.yaml", "semantic/tpcds.yaml"),
                           ("benchmark/golden_demo.yaml", "semantic/default.yaml")):
-        examples = [ExampleSpec(e["question"], e["sql"]) for e in _yaml(layer).get("examples") or []]
+        bank = layer.replace(".yaml", ".examples.yaml")  # verified examples added from feedback
+        raw = (_yaml(layer).get("examples") or []) + ((_yaml(bank).get("examples") or []) if os.path.exists(bank) else [])
+        examples = [ExampleSpec(e["question"], e["sql"]) for e in raw]
         monkeypatch.setattr("app.example_bank._examples", lambda examples=examples: examples)
         for case in _yaml(golden)["questions"]:
             for example in examples:

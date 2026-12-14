@@ -17,7 +17,7 @@ import os
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -205,6 +205,31 @@ def post_kill_switch(req: KillSwitchRequest, request: Request):
     state = set_kill_switch(req.enabled, req.reason, by=request.state.principal)
     log.warning("kill switch set to %s by %s", state, request.state.principal)
     return state
+
+
+class VerifiedExampleRequest(BaseModel):
+    message_id: str = Field(..., min_length=1, max_length=64)
+    # The question as it should be stored; defaults to the one that was asked.
+    question: Optional[str] = Field(None, max_length=500)
+    tags: List[str] = Field(default_factory=list, max_length=8)
+
+
+@app.post("/api/admin/verified-examples")
+def add_verified_example(req: VerifiedExampleRequest, request: Request):
+    """Confirm an answer: its question and SQL join the verified examples (checked first)."""
+    from .verified_bank import Rejected, add_example
+    message = store.answered_message(req.message_id)
+    if message is None:
+        raise HTTPException(404, "No such answer.")
+    if message.get("classification") not in (None, "in_scope") or not message.get("sql"):
+        raise HTTPException(400, "Only an answered question with SQL can become a verified example.")
+    question = (req.question or message.get("question") or "").strip()
+    try:
+        entry = add_example(question, message["sql"], req.tags, added_by=request.state.principal,
+                            source=f"message:{req.message_id}")
+    except Rejected as exc:
+        raise HTTPException(422, str(exc))
+    return {"status": "added", "example": entry}
 
 
 @app.get("/api/dashboard/admin-audit")

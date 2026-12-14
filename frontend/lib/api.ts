@@ -43,6 +43,10 @@ export const deleteConversation = (cid: string) =>
   sendJson("DELETE", `/api/conversations/${encodeURIComponent(cid)}`, undefined, "Could not delete");
 export const postFeedback = (messageId: string, rating: "up" | "down", comment?: string) =>
   sendJson("POST", "/api/feedback", { message_id: messageId, rating, comment }, "Feedback failed");
+/** Admin only: the answer's question and SQL join the verified examples (the server checks them first). */
+export const addVerifiedExample = (messageId: string, question?: string) =>
+  sendJson<{ status: string; example: { question: string } }>("POST", "/api/admin/verified-examples",
+    { message_id: messageId, question }, "Not saved");
 export const explainSql = (sql: string, question: string, model?: ModelProvider) =>
   sendJson<{ explanation: string }>("POST", "/api/explain-sql", { sql, question, model }, "Could not explain the query");
 
