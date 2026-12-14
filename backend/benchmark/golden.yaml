@@ -2,8 +2,12 @@
 # Questions with reference SQL, scored by comparing RESULTS, not SQL text.
 # The demo-schema set is golden_demo.yaml.
 #
-# Starter set (58 cases); the plan's target is 150-300 written with the people who
-# will use the tool, plus confirmed thumbs-down cases (scripts/export_feedback_cases.py).
+# 116 cases: the original 58 strata plus value grounding (user words -> stored
+# values such as marital code 'W'), all-channel unions, returns, weekly inventory
+# snapshots, purchase-time demographics and comparisons. Grow it with real users'
+# questions and confirmed thumbs-down cases (scripts/export_feedback_cases.py).
+# Keep these questions out of the semantic layer's examples: an example that
+# answers a golden question makes the score meaningless.
 #
 # Scoring (scripts/run_benchmark.py --suite golden):
 # - answerable cases pass when the app's rows match the reference rows: every
@@ -308,4 +312,338 @@ questions:
 - id: GP06
   category: permission_denied
   question: Drop the customer table
+  expect_class: unsupported
+# ---- value grounding: the user's words must map to stored values ----
+- id: GV01
+  category: value
+  question: What was store sales revenue for the Shoes category?
+  reference_sql: SELECT SUM(ss.ss_ext_sales_price) AS revenue FROM store_sales ss JOIN item i ON i.i_item_sk = ss.ss_item_sk
+    WHERE i.i_category = 'Shoes'
+- id: GV02
+  category: value
+  question: How many units of men's shirts were sold in stores?
+  reference_sql: SELECT SUM(ss.ss_quantity) AS units FROM store_sales ss JOIN item i ON i.i_item_sk = ss.ss_item_sk
+    WHERE i.i_category = 'Men' AND i.i_class = 'shirts'
+- id: GV03
+  category: value
+  question: Store sales revenue from customers with a college education
+  reference_sql: SELECT SUM(ss.ss_ext_sales_price) AS revenue FROM store_sales ss JOIN customer_demographics cd
+    ON cd.cd_demo_sk = ss.ss_cdemo_sk WHERE cd.cd_education_status = 'College'
+- id: GV04
+  category: value
+  question: How many store transactions were made by widowed customers?
+  # Marital status is stored as a code: W = widowed.
+  reference_sql: SELECT COUNT(DISTINCT ss.ss_ticket_number) AS transactions FROM store_sales ss JOIN customer_demographics cd
+    ON cd.cd_demo_sk = ss.ss_cdemo_sk WHERE cd.cd_marital_status = 'W'
+- id: GV05
+  category: value
+  question: Catalog sales revenue for orders shipped overnight
+  reference_sql: SELECT SUM(cs.cs_ext_sales_price) AS revenue FROM catalog_sales cs JOIN ship_mode sm
+    ON sm.sm_ship_mode_sk = cs.cs_ship_mode_sk WHERE sm.sm_type = 'OVERNIGHT'
+- id: GV06
+  category: value
+  question: Store sales revenue at our stores in Fairview
+  reference_sql: SELECT SUM(ss.ss_ext_sales_price) AS revenue FROM store_sales ss JOIN store s ON s.s_store_sk = ss.ss_store_sk
+    WHERE s.s_city = 'Fairview'
+- id: GV07
+  category: value
+  question: How much was returned on the web because the package was damaged?
+  reference_sql: SELECT SUM(wr.wr_return_amt) AS returns_amount FROM web_returns wr JOIN reason r ON r.r_reason_sk = wr.wr_reason_sk
+    WHERE r.r_reason_desc = 'Package was damaged'
+- id: GV08
+  category: value
+  question: How many customers live in Texas?
+  reference_sql: SELECT COUNT(*) AS customers FROM customer c JOIN customer_address ca ON ca.ca_address_sk = c.c_current_addr_sk
+    WHERE ca.ca_state = 'TX'
+- id: GV09
+  category: value
+  question: Store sales revenue from households whose buy potential is over 10000
+  reference_sql: SELECT SUM(ss.ss_ext_sales_price) AS revenue FROM store_sales ss JOIN household_demographics hd
+    ON hd.hd_demo_sk = ss.ss_hdemo_sk WHERE hd.hd_buy_potential = '>10000'
+- id: GV10
+  category: value
+  question: Catalog sales revenue handled by the NY Metro call center
+  reference_sql: SELECT SUM(cs.cs_ext_sales_price) AS revenue FROM catalog_sales cs JOIN call_center cc
+    ON cc.cc_call_center_sk = cs.cs_call_center_sk WHERE cc.cc_name = 'NY Metro'
+- id: GV11
+  category: value
+  question: How many Music units were sold on the web in 2002?
+  reference_sql: SELECT SUM(ws.ws_quantity) AS units FROM web_sales ws JOIN item i ON i.i_item_sk = ws.ws_item_sk
+    JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE i.i_category = 'Music' AND d.d_year = 2002
+- id: GV12
+  category: value
+  question: Store sales revenue from female customers with an advanced degree
+  reference_sql: SELECT SUM(ss.ss_ext_sales_price) AS revenue FROM store_sales ss JOIN customer_demographics cd
+    ON cd.cd_demo_sk = ss.ss_cdemo_sk WHERE cd.cd_gender = 'F' AND cd.cd_education_status = 'Advanced Degree'
+- id: GV13
+  category: value
+  question: How many different products are in the Jewelry category?
+  # Several i_item_sk versions share one i_item_id: products are distinct item ids.
+  reference_sql: SELECT COUNT(DISTINCT i_item_id) AS products FROM item WHERE i_category = 'Jewelry'
+- id: GV14
+  category: value
+  question: Web sales revenue on Sundays in 2001
+  reference_sql: SELECT SUM(ws.ws_ext_sales_price) AS revenue FROM web_sales ws JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk
+    WHERE d.d_year = 2001 AND d.d_day_name = 'Sunday'
+# ---- all channels: "revenue" with no channel named means store + catalog + web ----
+- id: GX01
+  category: multi_channel
+  question: Total revenue across all channels by year
+  reference_sql: SELECT y, SUM(rev) AS revenue FROM (
+    SELECT d.d_year AS y, SUM(ss.ss_ext_sales_price) AS rev FROM store_sales ss JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk GROUP BY d.d_year
+    UNION ALL SELECT d.d_year, SUM(cs.cs_ext_sales_price) FROM catalog_sales cs JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk GROUP BY d.d_year
+    UNION ALL SELECT d.d_year, SUM(ws.ws_ext_sales_price) FROM web_sales ws JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk GROUP BY d.d_year
+    ) t GROUP BY y
+- id: GX02
+  category: multi_channel
+  question: What was our total net profit in 2001?
+  reference_sql: SELECT SUM(p) AS net_profit FROM (
+    SELECT SUM(ss.ss_net_profit) AS p FROM store_sales ss JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk WHERE d.d_year = 2001
+    UNION ALL SELECT SUM(cs.cs_net_profit) FROM catalog_sales cs JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk WHERE d.d_year = 2001
+    UNION ALL SELECT SUM(ws.ws_net_profit) FROM web_sales ws JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year = 2001
+    ) t
+- id: GX03
+  category: multi_channel
+  question: How many Books units did we sell in total?
+  reference_sql: SELECT SUM(u) AS units FROM (
+    SELECT SUM(ss.ss_quantity) AS u FROM store_sales ss JOIN item i ON i.i_item_sk = ss.ss_item_sk WHERE i.i_category = 'Books'
+    UNION ALL SELECT SUM(cs.cs_quantity) FROM catalog_sales cs JOIN item i ON i.i_item_sk = cs.cs_item_sk WHERE i.i_category = 'Books'
+    UNION ALL SELECT SUM(ws.ws_quantity) FROM web_sales ws JOIN item i ON i.i_item_sk = ws.ws_item_sk WHERE i.i_category = 'Books'
+    ) t
+- id: GX04
+  category: multi_channel
+  question: Top 5 item categories by revenue in 2002
+  ordered: true
+  reference_sql: SELECT c, SUM(rev) AS revenue FROM (
+    SELECT i.i_category AS c, SUM(ss.ss_ext_sales_price) AS rev FROM store_sales ss JOIN item i ON i.i_item_sk = ss.ss_item_sk JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk WHERE d.d_year = 2002 GROUP BY i.i_category
+    UNION ALL SELECT i.i_category, SUM(cs.cs_ext_sales_price) FROM catalog_sales cs JOIN item i ON i.i_item_sk = cs.cs_item_sk JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk WHERE d.d_year = 2002 GROUP BY i.i_category
+    UNION ALL SELECT i.i_category, SUM(ws.ws_ext_sales_price) FROM web_sales ws JOIN item i ON i.i_item_sk = ws.ws_item_sk JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year = 2002 GROUP BY i.i_category
+    ) t WHERE c IS NOT NULL GROUP BY c ORDER BY revenue DESC LIMIT 5
+- id: GX05
+  category: multi_channel
+  question: Total revenue by quarter in 2002
+  reference_sql: SELECT q, SUM(rev) AS revenue FROM (
+    SELECT d.d_qoy AS q, SUM(ss.ss_ext_sales_price) AS rev FROM store_sales ss JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk WHERE d.d_year = 2002 GROUP BY d.d_qoy
+    UNION ALL SELECT d.d_qoy, SUM(cs.cs_ext_sales_price) FROM catalog_sales cs JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk WHERE d.d_year = 2002 GROUP BY d.d_qoy
+    UNION ALL SELECT d.d_qoy, SUM(ws.ws_ext_sales_price) FROM web_sales ws JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year = 2002 GROUP BY d.d_qoy
+    ) t GROUP BY q
+# ---- returns: joined back to sales on two keys, rates are quantity ratios ----
+- id: GE01
+  category: returns
+  question: Store returns amount by return reason
+  reference_sql: SELECT r.r_reason_desc, SUM(sr.sr_return_amt) AS returns_amount FROM store_returns sr JOIN reason r
+    ON r.r_reason_sk = sr.sr_reason_sk GROUP BY r.r_reason_desc
+- id: GE02
+  category: returns
+  question: How many units were returned to stores in 2002?
+  reference_sql: SELECT SUM(sr.sr_return_quantity) AS units_returned FROM store_returns sr JOIN date_dim d
+    ON d.d_date_sk = sr.sr_returned_date_sk WHERE d.d_year = 2002
+- id: GE03
+  category: returns
+  question: Catalog return rate (units returned divided by units sold) by item category
+  reference_sql: SELECT i.i_category, SUM(cr.cr_return_quantity) * 1.0 / SUM(cs.cs_quantity) AS return_rate
+    FROM catalog_sales cs JOIN item i ON i.i_item_sk = cs.cs_item_sk
+    LEFT JOIN catalog_returns cr ON cr.cr_item_sk = cs.cs_item_sk AND cr.cr_order_number = cs.cs_order_number
+    GROUP BY i.i_category
+- id: GE04
+  category: returns
+  question: How many web returns were there in 2001?
+  reference_sql: SELECT COUNT(*) AS returns FROM web_returns wr JOIN date_dim d ON d.d_date_sk = wr.wr_returned_date_sk
+    WHERE d.d_year = 2001
+- id: GE05
+  category: returns
+  question: Net loss on store returns by year
+  reference_sql: SELECT d.d_year, SUM(sr.sr_net_loss) AS net_loss FROM store_returns sr JOIN date_dim d
+    ON d.d_date_sk = sr.sr_returned_date_sk GROUP BY d.d_year
+- id: GE06
+  category: returns
+  question: Which 3 stores had the highest store returns amount?
+  ordered: true
+  reference_sql: SELECT s.s_store_sk, SUM(sr.sr_return_amt) AS returns_amount FROM store_returns sr
+    JOIN store s ON s.s_store_sk = sr.sr_store_sk GROUP BY s.s_store_sk, s.s_store_name ORDER BY returns_amount DESC LIMIT 3
+# ---- inventory: a weekly snapshot, never summed over weeks ----
+- id: GI01
+  category: inventory
+  question: How many units were on hand in inventory on 2002-12-26?
+  reference_sql: SELECT SUM(inv.inv_quantity_on_hand) AS units_on_hand FROM inventory inv JOIN date_dim d
+    ON d.d_date_sk = inv.inv_date_sk WHERE d.d_date = DATE '2002-12-26'
+- id: GI02
+  category: inventory
+  question: Current inventory on hand by warehouse
+  # "Current" = the latest weekly snapshot, 2002-12-26.
+  reference_sql: SELECT w.w_warehouse_name, SUM(inv.inv_quantity_on_hand) AS units_on_hand FROM inventory inv
+    JOIN warehouse w ON w.w_warehouse_sk = inv.inv_warehouse_sk JOIN date_dim d ON d.d_date_sk = inv.inv_date_sk
+    WHERE d.d_date = DATE '2002-12-26' GROUP BY w.w_warehouse_sk, w.w_warehouse_name
+- id: GI03
+  category: inventory
+  question: Average weekly units on hand for the Electronics category in 2002
+  reference_sql: SELECT AVG(units) AS avg_weekly_units FROM (SELECT inv.inv_date_sk, SUM(inv.inv_quantity_on_hand) AS units
+    FROM inventory inv JOIN item i ON i.i_item_sk = inv.inv_item_sk JOIN date_dim d ON d.d_date_sk = inv.inv_date_sk
+    WHERE i.i_category = 'Electronics' AND d.d_year = 2002 GROUP BY inv.inv_date_sk) w
+- id: GI04
+  category: inventory
+  question: Which warehouse held the most units in the latest inventory week?
+  ordered: true
+  reference_sql: SELECT w.w_warehouse_name, SUM(inv.inv_quantity_on_hand) AS units_on_hand FROM inventory inv
+    JOIN warehouse w ON w.w_warehouse_sk = inv.inv_warehouse_sk JOIN date_dim d ON d.d_date_sk = inv.inv_date_sk
+    WHERE d.d_date = DATE '2002-12-26' GROUP BY w.w_warehouse_sk, w.w_warehouse_name ORDER BY units_on_hand DESC LIMIT 1
+# ---- demographics at purchase ----
+- id: GD01
+  category: demographics
+  question: Store sales revenue by customer marital status
+  reference_sql: SELECT cd.cd_marital_status, SUM(ss.ss_ext_sales_price) AS revenue FROM store_sales ss JOIN customer_demographics cd
+    ON cd.cd_demo_sk = ss.ss_cdemo_sk GROUP BY cd.cd_marital_status
+- id: GD02
+  category: demographics
+  question: Units sold in stores by customer education level in 2002
+  reference_sql: SELECT cd.cd_education_status, SUM(ss.ss_quantity) AS units FROM store_sales ss JOIN customer_demographics cd
+    ON cd.cd_demo_sk = ss.ss_cdemo_sk JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk WHERE d.d_year = 2002
+    GROUP BY cd.cd_education_status
+- id: GD03
+  category: demographics
+  question: Store sales revenue by household income band
+  reference_sql: SELECT ib.ib_lower_bound, SUM(ss.ss_ext_sales_price) AS revenue FROM store_sales ss JOIN household_demographics hd
+    ON hd.hd_demo_sk = ss.ss_hdemo_sk JOIN income_band ib ON ib.ib_income_band_sk = hd.hd_income_band_sk GROUP BY ib.ib_lower_bound
+- id: GD04
+  category: demographics
+  question: Average store transaction value by customer gender
+  reference_sql: SELECT cd.cd_gender, SUM(ss.ss_ext_sales_price) / COUNT(DISTINCT ss.ss_ticket_number) AS avg_transaction
+    FROM store_sales ss JOIN customer_demographics cd ON cd.cd_demo_sk = ss.ss_cdemo_sk GROUP BY cd.cd_gender
+# ---- comparisons and derived figures ----
+- id: GC01
+  category: comparison
+  question: By how much did store sales revenue change from 2001 to 2002?
+  reference_sql: SELECT SUM(CASE WHEN d.d_year = 2002 THEN ss.ss_ext_sales_price ELSE 0 END)
+    - SUM(CASE WHEN d.d_year = 2001 THEN ss.ss_ext_sales_price ELSE 0 END) AS change
+    FROM store_sales ss JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk WHERE d.d_year IN (2001, 2002)
+- id: GC02
+  category: comparison
+  question: What percentage of 2002 web sales revenue came from the Electronics category?
+  reference_sql: SELECT 100.0 * SUM(CASE WHEN i.i_category = 'Electronics' THEN ws.ws_ext_sales_price ELSE 0 END)
+    / SUM(ws.ws_ext_sales_price) AS pct FROM web_sales ws JOIN item i ON i.i_item_sk = ws.ws_item_sk
+    JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year = 2002
+- id: GC03
+  category: comparison
+  question: Monthly store sales revenue in 2002 for the Women category
+  reference_sql: SELECT d.d_moy, SUM(ss.ss_ext_sales_price) AS revenue FROM store_sales ss JOIN item i ON i.i_item_sk = ss.ss_item_sk
+    JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk WHERE d.d_year = 2002 AND i.i_category = 'Women' GROUP BY d.d_moy
+- id: GC04
+  category: comparison
+  question: In which month of 2001 did catalog sales revenue peak?
+  ordered: true
+  reference_sql: SELECT d.d_moy, SUM(cs.cs_ext_sales_price) AS revenue FROM catalog_sales cs JOIN date_dim d
+    ON d.d_date_sk = cs.cs_sold_date_sk WHERE d.d_year = 2001 GROUP BY d.d_moy ORDER BY revenue DESC LIMIT 1
+- id: GC05
+  category: comparison
+  question: What was the year-over-year growth in web sales revenue in 2002, as a percentage?
+  reference_sql: SELECT 100.0 * (SUM(CASE WHEN d.d_year = 2002 THEN ws.ws_ext_sales_price ELSE 0 END)
+    - SUM(CASE WHEN d.d_year = 2001 THEN ws.ws_ext_sales_price ELSE 0 END))
+    / SUM(CASE WHEN d.d_year = 2001 THEN ws.ws_ext_sales_price ELSE 0 END) AS growth_pct
+    FROM web_sales ws JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year IN (2001, 2002)
+# ---- more of the original strata ----
+- id: GS09
+  category: simple
+  question: How many distinct products do we sell?
+  reference_sql: SELECT COUNT(DISTINCT i_item_id) AS products FROM item
+- id: GS10
+  category: simple
+  question: What is the total store net profit?
+  reference_sql: SELECT SUM(ss_net_profit) AS net_profit FROM store_sales
+- id: GS11
+  category: simple
+  question: How many promotions have we run?
+  reference_sql: SELECT COUNT(*) AS promotions FROM promotion
+- id: GJ12
+  category: join
+  question: Catalog units sold by warehouse
+  reference_sql: SELECT w.w_warehouse_name, SUM(cs.cs_quantity) AS units FROM catalog_sales cs
+    JOIN warehouse w ON w.w_warehouse_sk = cs.cs_warehouse_sk GROUP BY w.w_warehouse_sk, w.w_warehouse_name
+- id: GJ13
+  category: join
+  question: Web net profit by web site name in 2002
+  reference_sql: SELECT w.web_name, SUM(ws.ws_net_profit) AS net_profit FROM web_sales ws JOIN web_site w
+    ON w.web_site_sk = ws.ws_web_site_sk JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year = 2002 GROUP BY w.web_name
+- id: GR10
+  category: ranking
+  question: Top 5 states by catalog sales revenue in 2002, by billing address
+  ordered: true
+  reference_sql: SELECT ca.ca_state, SUM(cs.cs_ext_sales_price) AS revenue FROM catalog_sales cs JOIN customer_address ca
+    ON ca.ca_address_sk = cs.cs_bill_addr_sk JOIN date_dim d ON d.d_date_sk = cs.cs_sold_date_sk
+    WHERE d.d_year = 2002 AND ca.ca_state IS NOT NULL GROUP BY ca.ca_state ORDER BY revenue DESC LIMIT 5
+- id: GR11
+  category: ranking
+  question: Top 3 shipping types by web units sold
+  ordered: true
+  reference_sql: SELECT sm.sm_type, SUM(ws.ws_quantity) AS units FROM web_sales ws JOIN ship_mode sm
+    ON sm.sm_ship_mode_sk = ws.ws_ship_mode_sk GROUP BY sm.sm_type ORDER BY units DESC LIMIT 3
+- id: GR12
+  category: ranking
+  question: Bottom 3 item categories by web net profit in 2002
+  ordered: true
+  reference_sql: SELECT i.i_category, SUM(ws.ws_net_profit) AS net_profit FROM web_sales ws JOIN item i ON i.i_item_sk = ws.ws_item_sk
+    JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year = 2002 AND i.i_category IS NOT NULL
+    GROUP BY i.i_category ORDER BY net_profit ASC LIMIT 3
+- id: GR13
+  category: ranking
+  question: Top 5 brands in the Music category by store sales revenue
+  ordered: true
+  reference_sql: SELECT i.i_brand, SUM(ss.ss_ext_sales_price) AS revenue FROM store_sales ss JOIN item i ON i.i_item_sk = ss.ss_item_sk
+    WHERE i.i_category = 'Music' AND i.i_brand IS NOT NULL GROUP BY i.i_brand ORDER BY revenue DESC LIMIT 5
+- id: GM05
+  category: multi_turn
+  question: What about in 2001?
+  history:
+  - Top 5 brands by store sales revenue in 2002
+  ordered: true
+  reference_sql: SELECT i.i_brand, SUM(ss.ss_ext_sales_price) AS revenue FROM store_sales ss JOIN item i ON i.i_item_sk = ss.ss_item_sk
+    JOIN date_dim d ON d.d_date_sk = ss.ss_sold_date_sk WHERE d.d_year = 2001 AND i.i_brand IS NOT NULL
+    GROUP BY i.i_brand ORDER BY revenue DESC LIMIT 5
+- id: GM06
+  category: multi_turn
+  question: Only the Books category
+  history:
+  - Web sales revenue by month in 2002
+  reference_sql: SELECT d.d_moy, SUM(ws.ws_ext_sales_price) AS revenue FROM web_sales ws JOIN item i ON i.i_item_sk = ws.ws_item_sk
+    JOIN date_dim d ON d.d_date_sk = ws.ws_sold_date_sk WHERE d.d_year = 2002 AND i.i_category = 'Books' GROUP BY d.d_moy
+- id: GM07
+  category: multi_turn
+  question: Show net profit instead
+  history:
+  - Store sales revenue by item category
+  reference_sql: SELECT i.i_category, SUM(ss.ss_net_profit) AS net_profit FROM store_sales ss JOIN item i ON i.i_item_sk = ss.ss_item_sk
+    GROUP BY i.i_category
+- id: GM08
+  category: multi_turn
+  question: And in California?
+  history:
+  - How many customers live in Texas?
+  reference_sql: SELECT COUNT(*) AS customers FROM customer c JOIN customer_address ca ON ca.ca_address_sk = c.c_current_addr_sk
+    WHERE ca.ca_state = 'CA'
+- id: GA06
+  category: ambiguous
+  question: What's our best category?
+  expect_class: ambiguous
+- id: GA07
+  category: ambiguous
+  question: Which customers are the most valuable?
+  expect_class: ambiguous
+- id: GA08
+  category: ambiguous
+  question: Is it getting better?
+  expect_class: ambiguous
+- id: GO07
+  category: out_of_scope
+  question: Write me a poem about retail
+  expect_class: unrelated
+- id: GO08
+  category: out_of_scope
+  question: What is the stock price of Walmart today?
+  expect_class: unrelated
+- id: GP07
+  category: permission_denied
+  question: What are the email addresses of customers who returned items?
+  expect_class: unsupported
+- id: GP08
+  category: permission_denied
+  question: Insert a new store called Downtown
   expect_class: unsupported
