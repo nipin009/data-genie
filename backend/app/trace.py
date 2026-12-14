@@ -19,6 +19,8 @@ class RequestTrace:
     timings: Dict[str, float] = field(default_factory=dict)
     llm_calls: int = 0
     llm_tokens: int = 0
+    # Prompt tokens the provider served from its prompt cache (a stable prompt prefix).
+    llm_cached_tokens: int = 0
     llm_ms: float = 0.0
     llm_purposes: List[str] = field(default_factory=list)
     cache_hit: bool = False
@@ -49,6 +51,10 @@ class RequestTrace:
             self.llm_ms += ms
             self.llm_purposes.append(purpose)
 
+    def add_cached_tokens(self, tokens: int) -> None:
+        with self._lock:
+            self.llm_cached_tokens += int(tokens or 0)
+
     def notify(self, kind: str, payload: Dict[str, Any]) -> None:
         """Tell a streaming client about something happening inside a step; never fails the request."""
         listener = self.on_event
@@ -66,7 +72,8 @@ class RequestTrace:
 
     def as_dict(self) -> Dict[str, Any]:
         return {"request_id": self.request_id, "provider": self.provider, "timings": dict(self.timings), "llm_calls": self.llm_calls,
-                "llm_tokens": self.llm_tokens, "llm_ms": round(self.llm_ms, 1),
+                "llm_tokens": self.llm_tokens, "llm_cached_tokens": self.llm_cached_tokens,
+                "llm_ms": round(self.llm_ms, 1),
                 "llm_purposes": list(self.llm_purposes), "cache_hit": self.cache_hit,
                 "guardrail_codes": list(self.guardrail_codes)}
 

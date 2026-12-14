@@ -32,7 +32,8 @@ Benchmark files follow the active semantic layer (`scripts/redteam.dataset_file`
 
 - Use the **Gemini** provider for test and benchmark runs. Don't load local Ollama models or run long local-model
   jobs unless asked: the user wants RAM kept free.
-- The Gemini key is free tier: 15 requests/min per model. Keep `GEMINI_REQUESTS_PER_MINUTE` at 12–14.
+- The Gemini key is free tier: 15 requests/min and 500 requests/day per model. Keep `GEMINI_REQUESTS_PER_MINUTE`
+  at 12–14. A full golden run uses most of a day's quota; when it is used up the run stops and `--resume` finishes it.
 - Never print or log `GOOGLE_API_KEY` or other secrets from `.env`.
 - Don't commit or push unless asked.
 - Changes to semantic understanding belong in the semantic layer YAML (guidance, synonyms, enums)

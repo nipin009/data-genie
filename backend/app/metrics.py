@@ -65,9 +65,11 @@ def find_metrics(question: str) -> List[Metric]:
     return [m for m in hits if m.name not in superseded]
 
 
-def metrics_context(metrics: List[Metric]) -> str:
+def metrics_context(metrics: List[Metric], include_notes: bool = True) -> str:
+    """Matched metric formulas, after the layer's dataset notes unless ``include_notes`` is false
+    (the workflow puts the notes first instead, as a prompt prefix that does not change)."""
     from .semantic_layer import get_layer
-    notes = get_layer().prompt_notes()
+    notes = get_layer().prompt_notes() if include_notes else ""
     if not metrics:
         text = "No predefined business metric matched; use schema columns directly."
     else:

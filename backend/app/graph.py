@@ -38,6 +38,7 @@ from .logging_config import log, redact
 from .metrics import find_metrics, metrics_context
 from .query_planning import (StructuredQueryPlan, build_planned_query_spec, plan_question,
                              spec_is_complete)
+from .query_planning import _governed_type as query_planning_type
 from .query_spec import FilterSpec, QuerySpec, build_query_spec
 from .semantic_layer import apply_to_snapshot, get_layer
 from .schema_introspection import SchemaSnapshot, extract_schema, find_join_path, catalog_fingerprint
@@ -49,8 +50,9 @@ from .visualization import choose_chart
 from . import presentation
 
 # Errors that a model rewrite cannot fix: stop instead of repairing.
-SERVICE_ERRORS = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "deadline_exceeded", "cancelled"}
-NON_REPAIRABLE = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "deadline_exceeded",
+SERVICE_ERRORS = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "llm_quota_exhausted",
+                  "deadline_exceeded", "cancelled"}
+NON_REPAIRABLE = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "llm_quota_exhausted", "deadline_exceeded",
                   "cancelled", "sensitive_output"}
 # A failing first candidate is replaced by a passing alternative only for these
 # correctness failures. Never for a security refusal (sensitive columns, writes,
@@ -226,6 +228,13 @@ def _example_overlap(question: str) -> int:
     return sum(tag in tokens for tag in found[0].tags) if found else 0
 
 
+def _with_notes(context: str) -> str:
+    """The layer's dataset notes first: they are the same for every question, so prompts
+    built on this context share a prefix the provider can cache."""
+    notes = get_layer().prompt_notes()
+    return f"DATASET NOTES:\n{notes}\n\n{context}" if notes else context
+
+
 def _previous_model_plan(history: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
     """The last compiled governed plan in this conversation, with the question it answered."""
     turns = list(history or [])
@@ -338,13 +347,19 @@ def node_classify(state: AgentState) -> AgentState:
     settings = get_settings()
     question = state["question"]
     schema_context = None
+    governed = None
     if settings.LLM_MERGED_INTENT_PLAN and has_llm_runtime():
         retrieved = retrieve_relevant_schema(question, snap)
-        schema_context = fit_schema_context(retrieved, metrics_context(find_metrics(question)), question,
-                                            set(), settings.MAX_SCHEMA_CONTEXT_CHARS)
+        schema_context = _with_notes(fit_schema_context(retrieved, metrics_context(find_metrics(question), False),
+                                                        question, set(), settings.MAX_SCHEMA_CONTEXT_CHARS))
+        layer = get_layer()
+        if layer.model is not None:
+            # One call classifies and returns the governed plan (saves the planning call).
+            governed = {"model": layer.model, "context": _model_context(layer),
+                        "previous": _previous_model_plan(state.get("history"))}
     try:
         c = classify(question, snap.table_names(), state.get("history"), schema_context=schema_context,
-                     vocab=schema_vocabulary(snap))
+                     vocab=schema_vocabulary(snap), governed=governed)
     except GuardrailError as e:
         _note(e.code)
         # A model outage or overload is not a verdict on the question: answer
@@ -410,7 +425,7 @@ def node_retrieve(state: AgentState) -> AgentState:
     question = state["question"]
     metrics = find_metrics(question)
     retrieved = retrieve_relevant_schema(question, snap)
-    schema_context = render_schema_context(retrieved, metrics_context(metrics))
+    schema_context = _with_notes(render_schema_context(retrieved, metrics_context(metrics, False)))
     # A plan from the merged intent call is reused; fully specified template
     # questions skip planning; otherwise ask the planner. Every path degrades
     # safely to deterministic parsing when no model is available.
@@ -423,7 +438,8 @@ def node_retrieve(state: AgentState) -> AgentState:
     model = layer.model
     previous = _previous_model_plan(state.get("history")) if model is not None else None
     if state.get("plan"):
-        plan = StructuredQueryPlan(**state["plan"])
+        # From the merged intent+plan call; with a governed model it carries the governed plan too.
+        plan = (query_planning_type(model) if model is not None else StructuredQueryPlan).model_validate(state["plan"])
     elif trusted:
         log.info("planning skipped: verified example %r", trusted[0].question)
     elif model is None and spec_is_complete(build_query_spec(question)) and _example_overlap(question) >= 2:
@@ -459,8 +475,8 @@ def node_retrieve(state: AgentState) -> AgentState:
             spec.filters.append(item)
     retrieved["edges"] = [e for e in snap.join_edges if e[0] in retrieved["selected"] and e[2] in retrieved["selected"]]
     keep = {(f.table, f.column) for f in spec.filters if f.table and f.column}
-    schema_context = fit_schema_context(retrieved, metrics_context(metrics), question, keep,
-                                        settings.MAX_SCHEMA_CONTEXT_CHARS)
+    schema_context = _with_notes(fit_schema_context(retrieved, metrics_context(metrics, False), question, keep,
+                                                    settings.MAX_SCHEMA_CONTEXT_CHARS))
     ctx = schema_context + "\n" + resolution.render() + "\n" + examples_context(question) + "\n" + spec.render()
     out: AgentState = {"schema_context": ctx, "selected_tables": retrieved["selected"], "query_spec": spec.as_dict()}
     if trusted:
@@ -706,21 +722,57 @@ def node_generate(state: AgentState) -> AgentState:
         log.info("using SQL compiled from the governed plan")
         return {"sql": state["compiled_sql"], "retry_count": 0, "escalation_attempted": False,
                 "unhandled_fallback": False, "sql_source": "compiled",
-                "alternatives": _alternatives(state, "compiled", state["compiled_sql"])}
+                "alternatives": _alternatives(state, state["compiled_sql"])}
+    extra = 0 if state.get("retry_count") or not has_llm_runtime() else max(0, get_settings().SQL_CANDIDATES - 1)
     try:
-        sql = generate_sql_with_llm(state["question"], state.get("schema_context", ""), state.get("history"))
+        if extra:
+            # The first candidate and the independent ones are written at the same time.
+            sql, alternatives = _generate_together(state, extra)
+        else:
+            sql, alternatives = generate_sql_with_llm(state["question"], state.get("schema_context", ""),
+                                                      state.get("history")), []
     except GuardrailError as e:
         _note(e.code)
         return {"sql": "", "validation_error": e.detail, "error_code": e.code, "fatal": True,
                 "retry_count": state.get("retry_count", 0), "unhandled_fallback": False}
     log.info("generated SQL: %s", redact(sql))
-    alternatives = _alternatives(state, "generated", sql) if sql.strip() and not state.get("retry_count") else []
     return {"sql": sql, "retry_count": state.get("retry_count", 0), "sql_source": "generated",
             "alternatives": alternatives, "escalation_attempted": False, "unhandled_fallback": not bool(sql.strip())}
 
 
-def _alternatives(state: AgentState, primary_source: str, primary_sql: str) -> List[Dict[str, Any]]:
-    """Model-written candidates to compare with the first one (SQL_CANDIDATES - 1 of them).
+def _generate_together(state: AgentState, extra: int) -> Tuple[str, List[Dict[str, Any]]]:
+    """The first candidate (variant 0) and ``extra`` independent ones, requested concurrently.
+
+    A failure of the first raises (as a single generation would); a failed
+    extra one is skipped.
+    """
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+
+    def write(variant: int) -> str:
+        return generate_sql_with_llm(state["question"], state.get("schema_context", ""), state.get("history"),
+                                     variant=variant)
+    with ThreadPoolExecutor(max_workers=extra + 1) as pool:
+        futures = [pool.submit(contextvars.copy_context().run, write, v) for v in range(extra + 1)]
+        first = futures[0].result()
+        others: List[Dict[str, Any]] = []
+        seen = {" ".join(first.split()).lower()}
+        for future in futures[1:]:
+            try:
+                sql = future.result()
+            except GuardrailError as e:
+                _note(f"candidate_skipped:{e.code}")
+                continue
+            key = " ".join((sql or "").split()).lower()
+            if key and key not in seen:
+                seen.add(key)
+                others.append({"sql": sql, "source": "generated"})
+                log.info("candidate SQL: %s", redact(sql))
+    return first, (others if first.strip() else [])
+
+
+def _alternatives(state: AgentState, primary_sql: str) -> List[Dict[str, Any]]:
+    """Model-written queries to cross-check compiled SQL (SQL_CANDIDATES - 1 of them).
 
     A failed call costs the request nothing: the first candidate stands alone.
     """
@@ -732,7 +784,7 @@ def _alternatives(state: AgentState, primary_source: str, primary_sql: str) -> L
     for k in range(wanted):
         try:
             sql = generate_sql_with_llm(state["question"], state.get("schema_context", ""), state.get("history"),
-                                        variant=k + (1 if primary_source == "generated" else 0))
+                                        variant=k)
         except GuardrailError as e:
             _note(f"candidate_skipped:{e.code}")
             break
