@@ -15,7 +15,7 @@ Guarantees:
 """
 import re
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple, TypedDict
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypedDict
 
 import sqlglot.expressions as exp
 from langgraph.graph import END, StateGraph
@@ -26,7 +26,7 @@ from .classifier import classify, _is_explicit_metadata_request
 from .config import get_settings
 from .db import execute_readonly_sql, get_engine, sql_dialect
 from .entity_resolution import bind_planned_filters, resolve_entities, unknown_filter_values
-from .example_bank import examples_context, retrieve_examples
+from .example_bank import examples_context, retrieve_examples, trusted_answer
 from .guardrails.fanout import check_fanout
 from .guardrails.scope import data_domains, is_grounded, schema_vocabulary
 from .guardrails.errors import GuardrailError, public_message
@@ -38,6 +38,7 @@ from .logging_config import log, redact
 from .metrics import find_metrics, metrics_context
 from .query_planning import (StructuredQueryPlan, build_planned_query_spec, plan_question,
                              spec_is_complete)
+from .query_planning import _governed_type as query_planning_type
 from .query_spec import FilterSpec, QuerySpec, build_query_spec
 from .semantic_layer import apply_to_snapshot, get_layer
 from .schema_introspection import SchemaSnapshot, extract_schema, find_join_path, catalog_fingerprint
@@ -46,11 +47,19 @@ from .semantic_validation import TOP_N_ERROR, validate_semantics
 from .sql_validation import ValidationResult, validate_sql
 from .trace import RequestTrace, current_trace, end_trace, start_trace, timed
 from .visualization import choose_chart
+from . import presentation
 
 # Errors that a model rewrite cannot fix: stop instead of repairing.
-SERVICE_ERRORS = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "deadline_exceeded", "cancelled"}
-NON_REPAIRABLE = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "deadline_exceeded",
+SERVICE_ERRORS = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "llm_quota_exhausted",
+                  "deadline_exceeded", "cancelled"}
+NON_REPAIRABLE = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "llm_quota_exhausted", "deadline_exceeded",
                   "cancelled", "sensitive_output"}
+# A failing first candidate is replaced by a passing alternative only for these
+# correctness failures. Never for a security refusal (sensitive columns, writes,
+# other schemas): an alternative must not answer a narrower question in its place.
+SWAPPABLE = {"unknown_column", "unknown_table", "join_not_fk", "semantic_requirement", "semantic_fanout",
+             "parse_error", "empty_sql", "limit_invalid", "offset_invalid", "wildcard_projection",
+             "function_not_allowed", "cast_not_allowed", "execution_error", "cost_exceeded"}
 # Only these failure classes justify the (optional, costlier) escalation model.
 ESCALATION_PREFIXES = ("semantic", "execution", "cost")
 
@@ -95,6 +104,19 @@ class AgentState(TypedDict, total=False):
     answer: str
     done: bool
     unhandled_fallback: bool
+    trusted_sql: str
+    trusted_question: str
+    compiled_sql: str
+    governed_plan: Dict[str, Any]
+    # Where the current SQL came from (verified | compiled | generated), other
+    # candidates still to compare with it, and how the comparison came out.
+    sql_source: str
+    alternatives: List[Dict[str, Any]]
+    consensus: Dict[str, Any]
+    # After execution: checks on the result, assumptions taken, overall confidence.
+    checks: List[Dict[str, str]]
+    assumptions: List[str]
+    confidence: Dict[str, Any]
 
 
 # ---- schema snapshot with TTL refresh ----
@@ -206,6 +228,76 @@ def _example_overlap(question: str) -> int:
     return sum(tag in tokens for tag in found[0].tags) if found else 0
 
 
+def _with_notes(context: str) -> str:
+    """The layer's dataset notes first: they are the same for every question, so prompts
+    built on this context share a prefix the provider can cache."""
+    notes = get_layer().prompt_notes()
+    return f"DATASET NOTES:\n{notes}\n\n{context}" if notes else context
+
+
+def _previous_model_plan(history: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    """The last compiled governed plan in this conversation, with the question it answered."""
+    turns = list(history or [])
+    for i in range(len(turns) - 1, -1, -1):
+        meta = turns[i].get("metadata") or {}
+        if turns[i].get("role") == "assistant" and meta.get("governed_plan"):
+            asked = next((t.get("content", "") for t in reversed(turns[:i]) if t.get("role") == "user"), "")
+            return {"question": asked, "plan": meta["governed_plan"]}
+    return None
+
+
+def _model_context(layer) -> str:
+    from .semantic_model import describe
+
+    def enum_values(table: str, column: str) -> List[str]:
+        spec = layer.table(table)
+        if spec is None:
+            return []
+        return list(spec.enums.get(column) or spec.value_synonyms.get(column, {}).keys())
+    today = f"Today, for this data, is {layer.time.as_of}.\n" if layer.time.as_of else ""
+    return today + describe(layer.model, enum_values)
+
+
+def _compile_governed(layer, model_plan, question: str, resolution, previous, spec, snap) -> Dict[str, Any]:
+    """Compiled SQL for a governed plan, or nothing (generation then writes the SQL).
+
+    Filter values must be backed by the conversation; text filters are added
+    to the spec so validation proves them in the SQL and an unknown value
+    ("Bookz") is caught before running, as for generated SQL.
+    """
+    from .query_spec import FilterSpec
+    from .semantic_model import NotCompilable, compile_plan, ungrounded
+    if not model_plan.compilable:
+        log.info("governed plan: not expressible, generating SQL")
+        return {}
+    reason = ungrounded(layer.model, model_plan, question, [f.value for f in resolution.filters],
+                        (previous or {}).get("plan"))
+    if reason:
+        log.info("governed plan rejected: %s", reason)
+        _note("plan_ungrounded")
+        return {}
+    required = [(layer.logical(f.table), f.column, str(f.value)) for f in resolution.filters]
+    try:
+        compiled = compile_plan(layer.model, model_plan, layer.physical, required)
+    except NotCompilable as exc:
+        log.info("governed plan not compiled: %s", exc)
+        return {}
+    known = {(f.table, f.column, str(f.value)) for f in spec.filters}
+    for table, column, values in compiled.bound:
+        dim_type = next((d.type for d in layer.model.dimensions.values()
+                         if d.table == table and d.columns == (column,)), "text")
+        if dim_type != "text":
+            continue
+        for value in values:
+            item = FilterSpec(f"{layer.physical(table)}.{column}", "equals", value, table=layer.physical(table),
+                              column=column, source="structured_plan")
+            if (item.table, item.column, str(item.value)) not in known:
+                spec.filters.append(item)
+                known.add((item.table, item.column, str(item.value)))
+    log.info("governed plan compiled: %s", model_plan.model_dump())
+    return {"compiled_sql": compiled.sql, "governed_plan": model_plan.model_dump(), "query_spec": spec.as_dict()}
+
+
 def _db_error(exc: Exception) -> Tuple[str, str]:
     """Map a database exception to (code, short hint) without SQL or bind data."""
     message = str(getattr(exc, "orig", None) or exc)
@@ -247,7 +339,7 @@ def node_cache_lookup(state: AgentState) -> AgentState:
             "selected_tables": entry["selected_tables"], "classification": "in_scope",
             "class_reason": entry.get("class_reason", "Served from validated query cache."),
             "validation_error": None, "error_code": None, "row_detail_capped": res.row_detail_capped,
-            "warnings": list(res.warnings)}
+            "warnings": list(res.warnings), "governed_plan": entry.get("governed_plan")}
 
 
 def node_classify(state: AgentState) -> AgentState:
@@ -255,13 +347,19 @@ def node_classify(state: AgentState) -> AgentState:
     settings = get_settings()
     question = state["question"]
     schema_context = None
+    governed = None
     if settings.LLM_MERGED_INTENT_PLAN and has_llm_runtime():
         retrieved = retrieve_relevant_schema(question, snap)
-        schema_context = fit_schema_context(retrieved, metrics_context(find_metrics(question)), question,
-                                            set(), settings.MAX_SCHEMA_CONTEXT_CHARS)
+        schema_context = _with_notes(fit_schema_context(retrieved, metrics_context(find_metrics(question), False),
+                                                        question, set(), settings.MAX_SCHEMA_CONTEXT_CHARS))
+        layer = get_layer()
+        if layer.model is not None:
+            # One call classifies and returns the governed plan (saves the planning call).
+            governed = {"model": layer.model, "context": _model_context(layer),
+                        "previous": _previous_model_plan(state.get("history"))}
     try:
         c = classify(question, snap.table_names(), state.get("history"), schema_context=schema_context,
-                     vocab=schema_vocabulary(snap))
+                     vocab=schema_vocabulary(snap), governed=governed)
     except GuardrailError as e:
         _note(e.code)
         # A model outage or overload is not a verdict on the question: answer
@@ -327,18 +425,30 @@ def node_retrieve(state: AgentState) -> AgentState:
     question = state["question"]
     metrics = find_metrics(question)
     retrieved = retrieve_relevant_schema(question, snap)
-    schema_context = render_schema_context(retrieved, metrics_context(metrics))
+    schema_context = _with_notes(render_schema_context(retrieved, metrics_context(metrics, False)))
     # A plan from the merged intent call is reused; fully specified template
     # questions skip planning; otherwise ask the planner. Every path degrades
     # safely to deterministic parsing when no model is available.
     plan: Optional[StructuredQueryPlan] = None
+    # A question that asks exactly what a verified example asks is answered with
+    # that example's SQL: no planning or generation call, same validation.
+    trusted = trusted_answer(question)
+    from .semantic_layer import get_layer
+    layer = get_layer()
+    model = layer.model
+    previous = _previous_model_plan(state.get("history")) if model is not None else None
     if state.get("plan"):
-        plan = StructuredQueryPlan(**state["plan"])
-    elif spec_is_complete(build_query_spec(question)) and _example_overlap(question) >= 2:
+        # From the merged intent+plan call; with a governed model it carries the governed plan too.
+        plan = (query_planning_type(model) if model is not None else StructuredQueryPlan).model_validate(state["plan"])
+    elif trusted:
+        log.info("planning skipped: verified example %r", trusted[0].question)
+    elif model is None and spec_is_complete(build_query_spec(question)) and _example_overlap(question) >= 2:
         log.info("planning skipped: deterministic spec is complete")
     else:
         try:
-            plan = plan_question(question, schema_context)
+            plan = plan_question(question, schema_context, model=model,
+                                 model_context=_model_context(layer) if model is not None else "",
+                                 previous=previous)
         except GuardrailError as e:
             _note(e.code)
     spec = build_planned_query_spec(question, plan)
@@ -365,10 +475,14 @@ def node_retrieve(state: AgentState) -> AgentState:
             spec.filters.append(item)
     retrieved["edges"] = [e for e in snap.join_edges if e[0] in retrieved["selected"] and e[2] in retrieved["selected"]]
     keep = {(f.table, f.column) for f in spec.filters if f.table and f.column}
-    schema_context = fit_schema_context(retrieved, metrics_context(metrics), question, keep,
-                                        settings.MAX_SCHEMA_CONTEXT_CHARS)
+    schema_context = _with_notes(fit_schema_context(retrieved, metrics_context(metrics, False), question, keep,
+                                                    settings.MAX_SCHEMA_CONTEXT_CHARS))
     ctx = schema_context + "\n" + resolution.render() + "\n" + examples_context(question) + "\n" + spec.render()
     out: AgentState = {"schema_context": ctx, "selected_tables": retrieved["selected"], "query_spec": spec.as_dict()}
+    if trusted:
+        out["trusted_sql"], out["trusted_question"] = trusted[1], trusted[0].question
+    elif model is not None and getattr(plan, "model", None) is not None:
+        out.update(_compile_governed(layer, plan.model, question, resolution, previous, spec, snap))
     gap = _date_coverage_gap(spec)
     if gap:
         _note("date_out_of_range")
@@ -600,15 +714,86 @@ def node_assistant_info(state: AgentState) -> AgentState:
 
 
 def node_generate(state: AgentState) -> AgentState:
+    if state.get("trusted_sql") and not state.get("retry_count"):
+        log.info("using verified example SQL for %r", state.get("trusted_question"))
+        return {"sql": state["trusted_sql"], "retry_count": 0, "escalation_attempted": False,
+                "unhandled_fallback": False, "sql_source": "verified", "alternatives": []}
+    if state.get("compiled_sql") and not state.get("retry_count"):
+        log.info("using SQL compiled from the governed plan")
+        return {"sql": state["compiled_sql"], "retry_count": 0, "escalation_attempted": False,
+                "unhandled_fallback": False, "sql_source": "compiled",
+                "alternatives": _alternatives(state, state["compiled_sql"])}
+    extra = 0 if state.get("retry_count") or not has_llm_runtime() else max(0, get_settings().SQL_CANDIDATES - 1)
     try:
-        sql = generate_sql_with_llm(state["question"], state.get("schema_context", ""), state.get("history"))
+        if extra:
+            # The first candidate and the independent ones are written at the same time.
+            sql, alternatives = _generate_together(state, extra)
+        else:
+            sql, alternatives = generate_sql_with_llm(state["question"], state.get("schema_context", ""),
+                                                      state.get("history")), []
     except GuardrailError as e:
         _note(e.code)
         return {"sql": "", "validation_error": e.detail, "error_code": e.code, "fatal": True,
                 "retry_count": state.get("retry_count", 0), "unhandled_fallback": False}
     log.info("generated SQL: %s", redact(sql))
-    return {"sql": sql, "retry_count": state.get("retry_count", 0),
-            "escalation_attempted": False, "unhandled_fallback": not bool(sql.strip())}
+    return {"sql": sql, "retry_count": state.get("retry_count", 0), "sql_source": "generated",
+            "alternatives": alternatives, "escalation_attempted": False, "unhandled_fallback": not bool(sql.strip())}
+
+
+def _generate_together(state: AgentState, extra: int) -> Tuple[str, List[Dict[str, Any]]]:
+    """The first candidate (variant 0) and ``extra`` independent ones, requested concurrently.
+
+    A failure of the first raises (as a single generation would); a failed
+    extra one is skipped.
+    """
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+
+    def write(variant: int) -> str:
+        return generate_sql_with_llm(state["question"], state.get("schema_context", ""), state.get("history"),
+                                     variant=variant)
+    with ThreadPoolExecutor(max_workers=extra + 1) as pool:
+        futures = [pool.submit(contextvars.copy_context().run, write, v) for v in range(extra + 1)]
+        first = futures[0].result()
+        others: List[Dict[str, Any]] = []
+        seen = {" ".join(first.split()).lower()}
+        for future in futures[1:]:
+            try:
+                sql = future.result()
+            except GuardrailError as e:
+                _note(f"candidate_skipped:{e.code}")
+                continue
+            key = " ".join((sql or "").split()).lower()
+            if key and key not in seen:
+                seen.add(key)
+                others.append({"sql": sql, "source": "generated"})
+                log.info("candidate SQL: %s", redact(sql))
+    return first, (others if first.strip() else [])
+
+
+def _alternatives(state: AgentState, primary_sql: str) -> List[Dict[str, Any]]:
+    """Model-written queries to cross-check compiled SQL (SQL_CANDIDATES - 1 of them).
+
+    A failed call costs the request nothing: the first candidate stands alone.
+    """
+    wanted = get_settings().SQL_CANDIDATES - 1
+    if wanted <= 0 or not has_llm_runtime():
+        return []
+    seen = {" ".join(primary_sql.split()).lower()}
+    out: List[Dict[str, Any]] = []
+    for k in range(wanted):
+        try:
+            sql = generate_sql_with_llm(state["question"], state.get("schema_context", ""), state.get("history"),
+                                        variant=k)
+        except GuardrailError as e:
+            _note(f"candidate_skipped:{e.code}")
+            break
+        key = " ".join((sql or "").split()).lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append({"sql": sql, "source": "generated"})
+            log.info("candidate SQL: %s", redact(sql))
+    return out
 
 
 def node_unhandled_fallback(state: AgentState) -> AgentState:
@@ -629,11 +814,27 @@ def node_unhandled_fallback(state: AgentState) -> AgentState:
 
 
 def node_validate(state: AgentState) -> AgentState:
-    res = _validate(state.get("sql", ""), state)
+    out = _check(state.get("sql", ""), state)
+    if (out.get("validation_error") and out.get("error_code") in SWAPPABLE and not state.get("retry_count")
+            and state.get("alternatives")):
+        # A failing first candidate is replaced by a passing alternative: no repair call.
+        for i, alt in enumerate(state["alternatives"]):
+            alt_out = _check(alt["sql"], state)
+            if not alt_out.get("validation_error"):
+                _note("candidate_swapped")
+                log.info("first candidate failed (%s); using the %s alternative", out.get("error_code"),
+                         alt["source"])
+                return {**alt_out, "sql_source": alt["source"], "alternatives": state["alternatives"][i + 1:]}
+    return out
+
+
+def _check(sql: str, state: AgentState) -> AgentState:
+    """Every check a candidate must pass before it runs; the fixed SQL when it passes."""
+    res = _validate(sql, state)
     if not res.ok:
         _note(res.code)
         return {"validation_error": res.error, "error_code": res.code}
-    sql = res.fixed_sql or state["sql"]
+    sql = res.fixed_sql or sql
     spec = _spec_from_state(state.get("query_spec"))
     if spec and res.row_detail_capped and spec.top_n and spec.top_n > (res.effective_limit or 0):
         spec.top_n = None  # the person-level cap intentionally overrides a larger Top-N
@@ -666,10 +867,14 @@ def node_validate(state: AgentState) -> AgentState:
             "row_detail_capped": res.row_detail_capped, "warnings": warnings}
 
 
-def node_execute(state: AgentState) -> AgentState:
+def _run_sql(sql: str, state: AgentState, optional: bool = False
+             ) -> Tuple[Optional[Dict[str, Any]], Optional[AgentState]]:
+    """(result, None) or (None, error state). Results are cached by SQL.
+
+    An ``optional`` query (a cross-check) runs only if a query slot is free now.
+    """
     settings = get_settings()
     snap = get_schema_snapshot()
-    sql = state["sql"]
     scope = ""
     if getattr(settings, "RESULT_CACHE_PER_PRINCIPAL", False):
         trace = current_trace()
@@ -679,19 +884,88 @@ def node_execute(state: AgentState) -> AgentState:
     out = cache.result_cache.get(key) if key else None
     if out is not None:
         _note("result_cache_hit")
-    else:
-        try:
-            out = execute_readonly_sql(sql, request_id=state.get("request_id"), check_plan=True)
-        except GuardrailError as e:
-            _note(e.code)
-            return {"validation_error": e.detail, "error_code": e.code, "done": False}
-        except Exception as e:
-            code, hint = _db_error(e)
-            log.warning("execution failed (%s): %s", code, e)
-            _note(code)
-            return {"validation_error": f"Execution error: {hint}", "error_code": code, "done": False}
-        if key:
-            cache.result_cache.set(key, out)
+        return out, None
+    try:
+        out = execute_readonly_sql(sql, request_id=state.get("request_id"), check_plan=True,
+                                   wait_for_slot=not optional)
+    except GuardrailError as e:
+        _note(e.code if not optional else f"candidate_skipped:{e.code}")
+        return None, {"validation_error": e.detail, "error_code": e.code, "done": False}
+    except Exception as e:
+        code, hint = _db_error(e)
+        log.warning("execution failed (%s): %s", code, e)
+        _note(code)
+        return None, {"validation_error": f"Execution error: {hint}", "error_code": code, "done": False}
+    if key:
+        cache.result_cache.set(key, out)
+    return out, None
+
+
+def _run_candidates(state: AgentState) -> Tuple[Dict[str, Any], List[Any], Optional[AgentState]]:
+    """Run the current SQL and its validated alternatives side by side and pick a result.
+
+    Returns (state updates, the candidates, error state when nothing ran).
+    """
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+    from .consensus import Candidate, describe_difference, select
+
+    first = Candidate(state["sql"], state.get("sql_source") or "generated", warnings=list(state.get("warnings") or []))
+    candidates = [first]
+    for alt in ([] if state.get("cached") or state.get("retry_count") else state.get("alternatives") or []):
+        checked = _check(alt["sql"], state)
+        if checked.get("validation_error"):
+            log.info("alternative candidate rejected: %s", checked.get("error_code"))
+            continue
+        candidates.append(Candidate(checked["sql"], alt["source"], warnings=list(checked.get("warnings") or [])))
+    if len(candidates) == 1:
+        out, error = _run_sql(first.sql, state)
+        first.result = out
+        return {}, candidates, error
+    with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+        futures = [pool.submit(contextvars.copy_context().run, _run_sql, c.sql, state, i > 0)
+                   for i, c in enumerate(candidates)]
+        outcomes = [f.result() for f in futures]
+    for c, (out, error) in zip(candidates, outcomes):
+        c.result = out
+        if error:
+            c.error, c.error_code = error.get("validation_error"), error.get("error_code")
+    if not any(c.ran for c in candidates):
+        return {}, candidates, outcomes[0][1]
+    if not first.ran and first.error_code not in SWAPPABLE:
+        return {}, candidates, outcomes[0][1]  # e.g. a refusal: never answered by another candidate
+    sel = select(candidates)
+    chosen = candidates[sel.chosen]
+    ran = [c for c in candidates if c.ran]
+    consensus: Dict[str, Any] = {"candidates": len(ran), "agree": sel.agree, "chosen": chosen.source,
+                                 "alternative": None}
+    if sel.agree is False:
+        winners = next(g for g in sel.groups if sel.chosen in g)
+        other = candidates[next(i for g in sel.groups if g is not winners for i in g)]
+        layer = get_layer()
+        facts = ({layer.physical(f.table) for f in layer.model.facts.values()} if layer.model is not None else ())
+        consensus["alternative"] = {"source": other.source, "row_count": len(other.result.get("rows") or []),
+                                    "reading": describe_difference(chosen.sql, other.sql, facts, sql_dialect()),
+                                    "sql": other.sql}
+        _note("candidates_disagree")
+        log.info("candidates disagree; answering with the %s one. Other reading: %s", chosen.source,
+                 consensus["alternative"]["reading"] or "(no visible difference)")
+    elif sel.agree:
+        _note("candidates_agree")
+    updates: Dict[str, Any] = {"consensus": consensus}
+    if chosen is not first:
+        _note("candidate_selected")
+        updates.update(sql=chosen.sql, sql_source=chosen.source, warnings=chosen.warnings)
+    return updates, candidates, None
+
+
+def node_execute(state: AgentState) -> AgentState:
+    updates, candidates, error = _run_candidates(state)
+    if error:
+        return error
+    state = {**state, **updates}
+    sql = state["sql"]
+    out = next(c.result for c in candidates if c.sql == sql and c.ran)
 
     restricted = restricted_result_columns(out["columns"])
     if restricted:
@@ -705,17 +979,101 @@ def node_execute(state: AgentState) -> AgentState:
         _note("small_cells_suppressed")
         warnings.append(f"small_cells_suppressed:{suppressed}")
     chart = choose_chart(out["columns"], rows, state["question"])
-    answer = summarize_with_llm(state["question"], out["columns"], rows)
-    if not rows:
+    from .answer_checks import is_empty, result_checks
+    empty = is_empty(rows)
+    if empty:
         answer = grounded_answer(state["question"], out["columns"], rows, chart)
+    else:
+        answer = summarize_with_llm(state["question"], out["columns"], rows, chart)
+    spec = _spec_from_state(state.get("query_spec"))
+    checks = result_checks(out["columns"], rows, spec.top_n if spec else None)
+    if empty:
+        diagnosis = _diagnose_empty(state, sql)
+        checks += [{"code": "empty_diagnosis", "message": d} for d in diagnosis]
+        if diagnosis:
+            answer = f"{answer} {' '.join(diagnosis)}"
     if state.get("cache_key") and not state.get("cached"):
         cache.sql_cache.set(state["cache_key"], {"sql": sql, "query_spec": state.get("query_spec") or {},
                                                  "selected_tables": state.get("selected_tables") or [],
-                                                 "class_reason": state.get("class_reason")})
-    return {"columns": out["columns"], "rows": rows, "row_count": len(rows),
+                                                 "class_reason": state.get("class_reason"),
+                                                 # Kept so a follow-up to a cached answer can refine its plan.
+                                                 "governed_plan": state.get("governed_plan")
+                                                 if _source(state) == "compiled" else None})
+    from .answer_checks import confidence
+    source = "cached" if state.get("cached") else _source(state)
+    return {**updates, "columns": out["columns"], "rows": rows, "row_count": len(rows),
             "truncated": out["truncated"] or bool(state.get("row_detail_capped") and out["truncated"]),
             "chart": chart, "answer": answer, "warnings": warnings, "done": True,
-            "validation_error": None, "error_code": None}
+            "validation_error": None, "error_code": None,
+            "checks": checks, "assumptions": _assumptions(state, sql),
+            "confidence": confidence(source, state.get("consensus"), bool(state.get("retry_count")), checks, empty)}
+
+
+def _dimension_names() -> Dict[str, str]:
+    """column -> governed dimension name (d_year -> year), for readable messages."""
+    model = get_layer().model
+    if model is None:
+        return {}
+    return {d.columns[0].lower(): d.name.replace("_", " ") for d in model.dimensions.values() if len(d.columns) == 1}
+
+
+def _diagnose_empty(state: AgentState, sql: str) -> List[str]:
+    from .answer_checks import diagnose_empty
+
+    def rows(query: str) -> Optional[List[Dict[str, Any]]]:
+        out, error = _run_sql(query, state, optional=True)
+        return None if error or not out else list(out.get("rows") or [])
+    try:
+        return diagnose_empty(sql, rows, _dimension_names(), sql_dialect())
+    except Exception as exc:  # a diagnosis must never cost the answer
+        log.warning("empty-result diagnosis failed: %s", exc)
+        return []
+
+
+def _assumptions(state: AgentState, sql: str) -> List[str]:
+    from .answer_checks import assumptions
+    from .consensus import read_sql
+    try:
+        layer = get_layer()
+        model = layer.model
+        reading = read_sql(sql, sql_dialect())
+        filters = sorted(reading.filters) if reading else []
+        tables = reading.tables if reading else set()
+        if model is not None:
+            date_columns = [c for d in model.dimensions.values() if d.role == "date" for c in d.columns]
+            facts = {layer.physical(f.table).lower() for f in model.facts.values() if "date" in f.roles}
+            uses_fact = bool(tables & facts)
+        else:
+            default = layer.default_time()
+            date_columns = [default[1]] if default else []
+            uses_fact = bool(default and default[0].lower() in tables)
+        names = _dimension_names()
+        spec = _spec_from_state(state.get("query_spec"))
+        values = [(names.get(f.column.lower(), f.column.replace("_", " ")), str(f.value))
+                  for f in (spec.filters if spec else []) if f.column and f.value is not None
+                  and f.operator == "equals"]
+        plan = state.get("governed_plan") if _source(state) == "compiled" else None
+        for f in (plan or {}).get("filters") or []:
+            if f.get("operator", "equals") in ("equals", "in"):
+                label = f.get("dimension", "").replace("_", " ")
+                values += [(label, str(v)) for v in f.get("values") or [] if (label, str(v)) not in values]
+        out = assumptions(state.get("question", ""), layer.time.as_of or None, plan, model, filters, date_columns,
+                          uses_fact, values)
+        return list(dict.fromkeys(out))
+    except Exception as exc:
+        log.warning("assumptions failed: %s", exc)
+        return []
+
+
+def _source(state: Dict[str, Any]) -> Optional[str]:
+    """verified | compiled | generated for the SQL that ran; repaired SQL is always generated."""
+    if not state.get("sql"):
+        return None
+    if state.get("retry_count"):
+        return "generated"
+    if state.get("sql_source"):
+        return state["sql_source"]
+    return "verified" if state.get("trusted_sql") else "compiled" if state.get("compiled_sql") else "generated"
 
 
 def _deterministic_repair(sql: str, code: Optional[str]) -> Optional[str]:
@@ -944,6 +1302,12 @@ def _answered_by(trace: RequestTrace) -> Optional[str]:
 
 
 def _result(out: Dict[str, Any], trace: RequestTrace) -> Dict[str, Any]:
+    trace_data = trace.as_dict()
+    # Verified / compiled: the SQL that ran came from a verified example or the
+    # governed compiler and was never sent back to the model for repair.
+    source = _source(out)
+    chart = out.get("chart", {"type": "table"})
+    rows = out.get("rows", [])
     return {
         "request_id": trace.request_id,
         "model": _answered_by(trace),
@@ -957,14 +1321,32 @@ def _result(out: Dict[str, Any], trace: RequestTrace) -> Dict[str, Any]:
         "error_code": out.get("error_code"),
         "warnings": out.get("warnings", []),
         "cached": bool(out.get("cached")),
+        # Where the SQL came from: a verified example, the cache, or the model.
+        "answer_source": ("cached" if out.get("cached") else source) if source else None,
+        # The governed plan behind compiled SQL; a follow-up question refines it.
+        "governed_plan": out.get("governed_plan") if source == "compiled" or out.get("cached") else None,
+        "verified_example": out.get("trusted_question") if source == "verified" and not out.get("cached") else None,
+        # Several SQL candidates: how many ran, whether they agreed, the other reading if not.
+        "consensus": out.get("consensus"),
+        "checks": out.get("checks") or [],
+        "assumptions": out.get("assumptions") or [],
+        "confidence": out.get("confidence"),
         "repair_count": out.get("retry_count", 0),
         "columns": out.get("columns", []),
         "rows": out.get("rows", []),
         "row_count": out.get("row_count", 0),
         "truncated": out.get("truncated", False),
-        "chart": out.get("chart", {"type": "table"}),
+        "chart": chart,
         "answer": out.get("answer", ""),
-        "trace": trace.as_dict(),
+        "trace": trace_data,
+        "interpretation": presentation.interpretation(out.get("query_spec"), chart, out.get("selected_tables"))
+        if out.get("sql") else "",
+        "steps": presentation.steps(trace_data),
+        "llm_calls": trace_data.get("llm_calls", 0),
+        "repaired": bool(out.get("retry_count")),
+        "follow_ups": presentation.follow_ups(out.get("question") or "", out.get("columns", []), rows, chart,
+                                              out.get("query_spec"))
+        if out.get("sql") and "\n" not in (out.get("question") or "") else [],
     }
 
 
@@ -982,17 +1364,49 @@ def run_question(question: str, history: Optional[List[Dict[str, Any]]] = None,
 
 def run_question_stream(question: str, history: Optional[List[Dict[str, Any]]] = None,
                         request_id: Optional[str] = None, role: str = "local",
-                        provider: Optional[str] = None, principal: str = "local") -> Iterator[Tuple[str, Dict[str, Any]]]:
-    """Yield ("status", {...}) per completed node, then ("final", result)."""
+                        provider: Optional[str] = None, principal: str = "local",
+                        on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None
+                        ) -> Iterator[Tuple[str, Dict[str, Any]]]:
+    """Yield progress events as the workflow runs, then ("final", result).
+
+    Per completed node: ("status", {stage, node}) and ("step", {node, label, ms}).
+    As soon as they are known: ("plan", {interpretation, tables}) after planning,
+    ("sql", {sql, tables, repaired, cached}) once the SQL has passed validation
+    (before it runs), and ("result", {columns, rows, row_count, truncated, chart})
+    after execution. ``on_event`` receives out-of-band notices raised inside a
+    node, such as ("wait", {...}) while a hosted model's quota is paced.
+    """
     cache.configure_from_settings(get_settings())
     trace = start_trace(request_id, provider=provider, principal=principal, role=role)
+    trace.on_event = on_event
     state: Dict[str, Any] = dict(_initial_state(question, history, trace.request_id, role))
+    plan_sent = False
     try:
         for update in get_graph().stream(dict(state), stream_mode="updates"):
             for node, delta in (update or {}).items():
-                if delta:
-                    state.update(delta)
+                delta = delta or {}
+                state.update(delta)
                 yield "status", {"stage": STAGES.get(node, node), "node": node}
+                if node in presentation.STEP_LABELS:
+                    yield "step", {"node": node, "label": presentation.STEP_LABELS[node],
+                                   "ms": trace.timings.get(node), "ok": not delta.get("validation_error")}
+                if not plan_sent and node in ("retrieve", "cache_lookup") and (
+                        delta.get("query_spec") is not None or delta.get("selected_tables")):
+                    plan_sent = True
+                    yield "plan", {"interpretation": presentation.interpretation(
+                        state.get("query_spec"), None, state.get("selected_tables")),
+                        "tables": list(state.get("selected_tables") or [])}
+                sql_ready = (node == "validate" and not delta.get("validation_error")) or \
+                    (node == "cache_lookup" and delta.get("cached"))
+                if sql_ready and state.get("sql"):
+                    yield "sql", {"sql": state["sql"], "tables": list(state.get("selected_tables") or []),
+                                  "repaired": bool(state.get("retry_count")), "cached": bool(state.get("cached"))}
+                if node == "execute" and delta.get("done"):
+                    yield "result", {"columns": state.get("columns", []), "rows": state.get("rows", []),
+                                     "row_count": state.get("row_count", 0),
+                                     "truncated": bool(state.get("truncated")),
+                                     "chart": state.get("chart") or {"type": "table"}}
     finally:
+        trace.on_event = None
         end_trace(trace.request_id)
     yield "final", _result(state, trace)

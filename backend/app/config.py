@@ -76,6 +76,12 @@ class Settings(BaseSettings):
     # 30s LLM timeout in ~5/18 benchmark questions (2026-12-05 runs), while the
     # two-call path had no timeouts and higher accuracy. Re-evaluate per model.
     LLM_MERGED_INTENT_PLAN: bool = False
+    # SQL candidates per question. With 2, SQL from the governed compiler is
+    # cross-checked by one model-written query, and a model-written query by a
+    # second, independently prompted one; both are run and their results
+    # compared (app/consensus.py). Each extra candidate costs one model call.
+    # Verified-example answers are never cross-checked. 1 turns this off.
+    SQL_CANDIDATES: int = 2
 
     # Database roles. DATABASE_URL is the least-privileged *query* role used for
     # generated SQL. Memory/audit tables and admin mutations may use separate
@@ -121,6 +127,8 @@ class Settings(BaseSettings):
     # descriptions, synonyms and metric formulas. Empty = semantic/default.yaml.
     # SEMANTIC_STRICT fails readiness when the layer and the database disagree.
     SEMANTIC_LAYER_PATH: str = ""
+    # Verified-example bank merged into the layer; default <layer>.examples.yaml next to it.
+    VERIFIED_EXAMPLES_PATH: str = ""
     SEMANTIC_STRICT: bool = False
     # Business time zone for "last month"/"today" and the DB session. Empty =
     # the semantic layer's time.timezone (UTC if unset).

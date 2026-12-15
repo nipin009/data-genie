@@ -13,7 +13,7 @@
 """
 import threading
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Set
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
@@ -26,7 +26,9 @@ _engines: Dict[str, Engine] = {}
 _engines_lock = threading.Lock()
 _query_slots: Optional[threading.BoundedSemaphore] = None
 _query_slots_size = 0
-_active_backends: Dict[str, int] = {}
+# request id -> backend pids of its running queries (candidates run side by side).
+_active_backends: Dict[str, Set[int]] = {}
+_backends_lock = threading.Lock()
 
 
 def _create(db_url: str) -> Engine:
@@ -237,14 +239,16 @@ def _slots() -> threading.BoundedSemaphore:
 
 
 def cancel_query(request_id: str) -> bool:
-    """Cancel the in-flight analytic query for a request (PostgreSQL only)."""
-    pid = _active_backends.get(request_id)
-    if pid is None:
+    """Cancel the in-flight analytic queries for a request (PostgreSQL only)."""
+    with _backends_lock:
+        pids = sorted(_active_backends.get(request_id) or ())
+    if not pids:
         return False
     try:
         with get_engine().connect() as conn:
-            conn.execute(text("SELECT pg_cancel_backend(:pid)"), {"pid": pid})
-        log.info("cancelled backend %s for request %s", pid, request_id)
+            for pid in pids:
+                conn.execute(text("SELECT pg_cancel_backend(:pid)"), {"pid": pid})
+        log.info("cancelled backends %s for request %s", pids, request_id)
         return True
     except Exception as exc:
         log.warning("query cancellation failed for %s: %s", request_id, exc)
@@ -258,20 +262,30 @@ def execute_readonly_sql(
     max_rows: Optional[int] = None,
     request_id: Optional[str] = None,
     check_plan: bool = False,
+    wait_for_slot: bool = True,
 ) -> Dict[str, Any]:
-    """Execute a validated SELECT and return columns + rows (list of dicts)."""
+    """Execute a validated SELECT and return columns + rows (list of dicts).
+
+    ``wait_for_slot=False`` (an optional cross-check query) takes a query slot
+    only when one is free now, so it never makes another request wait.
+    """
     settings = get_settings()
     limit = max_rows or settings.MAX_ROWS
     eng = engine or get_engine()
     slots = _slots()
-    if not slots.acquire(timeout=max(1.0, settings.QUERY_TIMEOUT_MS / 1000)):
+    acquired = (slots.acquire(timeout=max(1.0, settings.QUERY_TIMEOUT_MS / 1000)) if wait_for_slot
+                else slots.acquire(blocking=False))
+    if not acquired:
         raise GuardrailError("db_busy", "All analytic query slots are busy.")
+    pid = None
     try:
         with readonly_session(eng) as conn:
             plan = None
             if is_postgres(eng):
                 if request_id:
-                    _active_backends[request_id] = conn.execute(text("SELECT pg_backend_pid()")).scalar()
+                    pid = conn.execute(text("SELECT pg_backend_pid()")).scalar()
+                    with _backends_lock:
+                        _active_backends.setdefault(request_id, set()).add(pid)
                 if check_plan:
                     plan = _check_plan(conn, sql)
             # exec_driver_sql avoids SQLAlchemy treating ":word" in literals as
@@ -292,8 +306,13 @@ def execute_readonly_sql(
                 out["plan"] = plan
             return out
     finally:
-        if request_id:
-            _active_backends.pop(request_id, None)
+        if request_id and pid is not None:
+            with _backends_lock:
+                running = _active_backends.get(request_id)
+                if running is not None:
+                    running.discard(pid)
+                    if not running:
+                        _active_backends.pop(request_id, None)
         slots.release()
 
 

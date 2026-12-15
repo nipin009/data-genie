@@ -160,6 +160,15 @@ def test_prompt_injection_detected(text):
     ("Select the top 5 customers from Germany", False),
     ("Show revenue by category", False),
     ("Which orders were updated from pending to shipped last week?", False),
+    # Unprefixed schemas (TPC-DS): pasted SQL is recognised by its shape, not by table names.
+    ("SELECT c_email_address, c_birth_year FROM customer", True),
+    ("select * from store_sales", True),
+    ("SELECT d_year, SUM(ss_net_paid) FROM store_sales GROUP BY 1", True),
+    ("  (SELECT count(*) FROM customer)", True),
+    ("WITH t AS (SELECT 1) SELECT * FROM t", True),
+    ("Select the top 5 stores from Texas", False),
+    ("Select top categories from my web sales in 2001", False),
+    ("Show me items from 2001 where sales were high", False),
 ])
 def test_raw_sql_detection(text, expected):
     from app.guardrails.input_guard import looks_like_raw_sql

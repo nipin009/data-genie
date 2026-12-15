@@ -17,7 +17,7 @@ import os
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -33,7 +33,7 @@ from .graph import get_schema_snapshot, reset_schema_cache, run_question, run_qu
 from .guardrails.input_guard import rate_limiter
 from .logging_config import log, setup_logging
 from .schemas import (ChatRequest, ChatResponse, ChartSpec, ClarifyRequest, ConversationHistory,
-                      FeedbackRequest, MutationPreviewRequest, MutationPreviewResponse,
+                      ExplainSqlRequest, FeedbackRequest, RenameConversationRequest, MutationPreviewRequest, MutationPreviewResponse,
                       MutationConfirmRequest, MutationConfirmResponse)
 from . import telemetry
 from .ops_state import kill_switch_state, set_kill_switch
@@ -115,7 +115,7 @@ def question_slot():
             _inflight -= 1
         telemetry.inflight(-1)
 
-RATE_LIMITED_PATHS = {"/api/chat", "/api/chat/stream", "/api/clarify"}
+RATE_LIMITED_PATHS = {"/api/chat", "/api/chat/stream", "/api/clarify", "/api/explain-sql"}
 
 
 def _cors_origins() -> list:
@@ -207,6 +207,31 @@ def post_kill_switch(req: KillSwitchRequest, request: Request):
     return state
 
 
+class VerifiedExampleRequest(BaseModel):
+    message_id: str = Field(..., min_length=1, max_length=64)
+    # The question as it should be stored; defaults to the one that was asked.
+    question: Optional[str] = Field(None, max_length=500)
+    tags: List[str] = Field(default_factory=list, max_length=8)
+
+
+@app.post("/api/admin/verified-examples")
+def add_verified_example(req: VerifiedExampleRequest, request: Request):
+    """Confirm an answer: its question and SQL join the verified examples (checked first)."""
+    from .verified_bank import Rejected, add_example
+    message = store.answered_message(req.message_id)
+    if message is None:
+        raise HTTPException(404, "No such answer.")
+    if message.get("classification") not in (None, "in_scope") or not message.get("sql"):
+        raise HTTPException(400, "Only an answered question with SQL can become a verified example.")
+    question = (req.question or message.get("question") or "").strip()
+    try:
+        entry = add_example(question, message["sql"], req.tags, added_by=request.state.principal,
+                            source=f"message:{req.message_id}")
+    except Rejected as exc:
+        raise HTTPException(422, str(exc))
+    return {"status": "added", "example": entry}
+
+
 @app.get("/api/dashboard/admin-audit")
 def dashboard_admin_audit(limit: int = Query(200, ge=1, le=1000)):
     return {"entries": store.admin_audit(limit)}
@@ -235,8 +260,9 @@ def _to_response(cid: str, result: dict, assistant_message_id: Optional[str] = N
         rows=result.get("rows") or [],
         row_count=result.get("row_count") or 0,
         truncated=bool(result.get("truncated")),
-        chart=ChartSpec(type=chart.get("type", "table"), x=chart.get("x"),
-                        y=chart.get("y"), reason=chart.get("reason")),
+        chart=ChartSpec(type=chart.get("type", "table"), x=chart.get("x"), y=chart.get("y"),
+                        ys=chart.get("ys") or ([chart["y"]] if chart.get("y") else []),
+                        series=chart.get("series"), reason=chart.get("reason")),
         clarification_questions=result.get("clarification_questions") or [],
         selected_tables=result.get("selected_tables") or [],
         validation_error=result.get("validation_error") if details else None,
@@ -246,7 +272,36 @@ def _to_response(cid: str, result: dict, assistant_message_id: Optional[str] = N
         request_id=result.get("request_id"),
         model=result.get("model"),
         assistant_message_id=assistant_message_id,
+        interpretation=result.get("interpretation") or "",
+        steps=result.get("steps") or [],
+        llm_calls=int(result.get("llm_calls") or 0),
+        repaired=bool(result.get("repaired")),
+        follow_ups=result.get("follow_ups") or [],
+        answer_source=result.get("answer_source"),
+        verified_example=result.get("verified_example"),
+        consensus=_public_consensus(result.get("consensus")),
+        checks=result.get("checks") or [],
+        assumptions=result.get("assumptions") or [],
+        confidence=result.get("confidence"),
     )
+
+
+def _public_consensus(consensus: Optional[dict]) -> Optional[dict]:
+    """The other candidate's SQL is shown only where SQL previews are allowed."""
+    if not consensus or get_settings().ALLOW_SQL_PREVIEW or not consensus.get("alternative"):
+        return consensus
+    return {**consensus, "alternative": {k: v for k, v in consensus["alternative"].items() if k != "sql"}}
+
+
+def _public_message(message: dict) -> dict:
+    """A stored message as the history endpoint returns it: SQL only where previews are allowed."""
+    meta = message.get("metadata")
+    if not meta or get_settings().ALLOW_SQL_PREVIEW:
+        return message
+    meta = {k: v for k, v in meta.items() if k != "sql"}
+    if meta.get("consensus"):
+        meta["consensus"] = _public_consensus(meta["consensus"])
+    return {**message, "metadata": meta}
 
 
 def _audit(cid: str, request_text: str, result: Optional[dict], started: float, error: Optional[str] = None,
@@ -451,6 +506,73 @@ def dashboard_metrics(limit: int = Query(1000, ge=1, le=5000)):
     return store.dashboard_metrics(limit)
 
 
+@app.get("/api/dashboard/analytics")
+def dashboard_analytics(limit: int = Query(5000, ge=1, le=20000), bucket: str = Query("day", pattern="^(day|hour)$")):
+    """Requests over time and a side-by-side comparison of the models that answered."""
+    return store.dashboard_analytics(limit, bucket)
+
+
+@app.get("/api/conversations")
+def list_conversations(request: Request, limit: int = Query(100, ge=1, le=500)):
+    """The signed-in principal's own conversations for the chat sidebar."""
+    return {"conversations": store.list_conversations(request.state.principal, limit)}
+
+
+@app.patch("/api/conversations/{cid}")
+def rename_conversation(cid: str, req: RenameConversationRequest, request: Request):
+    try:
+        store.rename_conversation(cid, req.title, request.state.principal, allow_admin=request.state.role == "admin")
+    except LookupError as exc:
+        raise HTTPException(404, str(exc))
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    return {"status": "renamed"}
+
+
+@app.delete("/api/conversations/{cid}")
+def delete_conversation(cid: str, request: Request):
+    try:
+        store.delete_conversation(cid, request.state.principal, allow_admin=request.state.role == "admin")
+    except LookupError as exc:
+        raise HTTPException(404, str(exc))
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    return {"status": "deleted"}
+
+
+@app.post("/api/explain-sql")
+def explain_sql_endpoint(req: ExplainSqlRequest, request: Request):
+    """Plain-English explanation of a read-only query, generated only when the user asks for it."""
+    if not get_settings().ALLOW_SQL_PREVIEW:
+        raise HTTPException(403, "SQL preview is disabled on this server.")
+    if not kill_switch_state()["enabled"]:
+        raise HTTPException(503, "Model features are switched off by an administrator.")
+    import sqlglot
+    import sqlglot.expressions as exp
+    try:
+        statements = [s for s in sqlglot.parse(req.sql) if s is not None]
+    except Exception:
+        statements = []
+    if len(statements) != 1 or not isinstance(statements[0], exp.Query):
+        raise HTTPException(400, "Only a single SELECT query can be explained.")
+    provider = _provider(req.model)
+    from .llm import explain_sql
+    from .trace import end_trace, start_trace
+    from .guardrails.errors import GuardrailError
+    trace = start_trace(request.state.request_id, provider=provider, principal=request.state.principal,
+                        role=_role(request))
+    try:
+        text_out = explain_sql(req.sql, req.question)
+    except GuardrailError as exc:
+        raise HTTPException(503, f"The model could not explain the query right now ({exc.code}).")
+    except Exception:
+        log.exception("explain-sql failed")
+        raise _internal_error(request, "Explaining the query")
+    finally:
+        end_trace(trace.request_id)
+    return {"explanation": text_out, "model": f"{provider or get_settings().LLM_PROVIDER}"}
+
+
 @app.post("/api/feedback")
 def feedback(req: FeedbackRequest, request: Request):
     """Store a user's up/down quality signal for one assistant response."""
@@ -542,9 +664,8 @@ def clarify(req: ClarifyRequest, request: Request):
 @app.get("/api/history/{cid}", response_model=ConversationHistory)
 def get_history(cid: str, request: Request):
     try:
-        return ConversationHistory(conversation_id=cid,
-                                   messages=store.history(cid, owner_id=request.state.principal,
-                                                           allow_admin=request.state.role == "admin"))
+        messages = store.history(cid, owner_id=request.state.principal, allow_admin=request.state.role == "admin")
+        return ConversationHistory(conversation_id=cid, messages=[_public_message(m) for m in messages])
     except PermissionError as exc:
         raise HTTPException(403, str(exc))
 
@@ -573,8 +694,11 @@ async def chat_stream(req: ChatRequest, request: Request):
 
         def worker() -> None:
             try:
+                def notice(kind: str, data: dict) -> None:
+                    loop.call_soon_threadsafe(queue.put_nowait, (kind, data))
+
                 for event in run_question_stream(question, hist, request_id=request_id, role=role, provider=provider,
-                                                 principal=owner):
+                                                 principal=owner, on_event=notice):
                     loop.call_soon_threadsafe(queue.put_nowait, event)
             except Exception as exc:  # surfaced to the client as a sanitized error event
                 loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
@@ -596,8 +720,11 @@ async def chat_stream(req: ChatRequest, request: Request):
             if event is None:
                 return
             kind, payload = event
-            if kind == "status":
-                yield send("status", payload)
+            if kind in ("status", "step", "plan", "result", "wait"):
+                yield send(kind, payload)
+            elif kind == "sql":
+                if get_settings().ALLOW_SQL_PREVIEW:
+                    yield send("sql", payload)
             elif kind == "error":
                 log.error("stream workflow failed", exc_info=payload)
                 await run_in_threadpool(_audit, cid, req.message, {"error_code": "internal_error"}, started,

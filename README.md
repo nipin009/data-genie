@@ -98,13 +98,111 @@ What makes it realistic:
   weekly inventory snapshots, NULL groups.
 - **A fixed "today".** `time.as_of: 2003-01-02`, so "last year" means 2002 for
   this historical data.
+- **Value synonyms.** `value_synonyms` maps everyday words to stored codes:
+  "widowed" to marital status `W`, "Texas" to state `TX`, "bachelor's degree"
+  to `4 yr Degree`. Value linking turns them into mandatory filters.
+- **Verified examples.** 33 question/SQL pairs. The closest ones by question
+  shape (years, numbers and months masked) are shown to the model. A question
+  that asks exactly what an example asks, apart from the year, is answered with
+  that example's SQL, with no model call for planning or SQL. That SQL is still
+  validated, and the response says `answer_source: "verified"`. Examples must
+  stay clear of golden questions; a test enforces it.
+- **Governed semantic model.** The `semantic_model` section declares 12 facts,
+  31 dimensions and 37 measures (`app/semantic_model.py`). Each fact names its
+  join roles: catalog sales reach the calendar through the sold date and the
+  customer through the billing columns. The one planning call also returns a
+  plan over these ids, such as `{measures: [revenue], group_by: [category],
+  filters: [year = 2002], top_n: 5}`. Code then writes the SQL:
+  - all-channel measures are a UNION ALL of per-channel aggregates, never a
+    join of two facts;
+  - stores, customers and warehouses are grouped by key and shown by name;
+  - rankings leave out NULL groups;
+  - inventory is summed per week and averaged across weeks, unless one week
+    is named.
+
+  Every filter value must come from the question, value linking or the
+  previous plan of a follow-up; the planner cannot add filters of its own.
+  The compiled SQL goes through the same validation as generated SQL, and the
+  response says `answer_source: "compiled"`. Questions the model cannot
+  express (comparisons of periods, shares, growth, row lists) fall back to
+  generated SQL. The plan is stored with the answer, so a follow-up
+  ("only Books", "what about 2001") refines it.
+- **Candidates and cross-checks.** With `SQL_CANDIDATES=2`, compiled SQL is
+  cross-checked by one query written by the model. Model-written SQL gets a
+  second, independently prompted query. Verified-example answers are not
+  cross-checked. The candidates are validated, then run side by side. A
+  cross-check only takes a free query slot, so it never makes another request
+  wait. Their results are compared with the golden scorer's rules
+  (`app/result_compare.py`) and selected as follows (`app/consensus.py`):
+  - the largest agreeing group wins, then verified > compiled > generated,
+    then a non-empty result;
+  - a first candidate that fails a correctness check is replaced by a passing
+    one, with no repair call. A refusal (sensitive columns, writes) is never
+    answered by another candidate.
+
+  The response's `consensus` says how many candidates ran and whether they
+  agreed. When they disagree, it describes the other reading from its SQL,
+  for example "uses catalog sales, store sales and web sales instead of store
+  sales" or "has no filter d_year = 2002".
+- **Checks after execution** (`app/answer_checks.py`, no model calls):
+  - An empty result (or a total over nothing) is diagnosed. Each filter is
+    dropped in turn and the query run again on a free query slot, so the
+    answer can say "No data matches year = 2010; without that filter there
+    would be a result."
+  - Impossible values are flagged: shares above 100%, negative counts. So is a
+    ranking with fewer groups than asked for.
+  - The response lists the `assumptions` the answer took, for example:
+    - "Dates are relative to 2003-01-02";
+    - "Revenue adds up catalog sales, store sales and web sales";
+    - "All dates in the data are included, since no period was named";
+    - "Read as marital status = W";
+    - inventory averaged across weeks;
+    - NULL groups left out of rankings.
+  - A `confidence` level (high/medium/low, with reasons) comes from the SQL's
+    source, whether candidates agreed, repairs and the checks.
+
+  The chat UI shows these under each answer: source and confidence badges, the
+  other reading when candidates disagreed, and a folded list of assumptions.
+  With `ALLOW_SQL_PREVIEW=false`, no SQL is returned, the other candidate's SQL
+  included, and the history endpoint now hides stored SQL too.
+- **Learning loop** (`app/verified_bank.py`, runbook `bad-answers`):
+  - **Wrong answers become golden cases.** 👎 answers are exported for review
+    with stable ids; the other reading's SQL is offered as a suggested
+    reference. Reviewed cases are appended to the golden file only if the
+    reference runs and returns data and no verified example answers them.
+  - **Confirmed answers become verified examples.** An admin can use
+    `POST /api/admin/verified-examples` (the "Save" button in Details), or
+    approve exported 👍 answers. These go to `semantic/tpcds.examples.yaml`,
+    which the layer merges and reloads without a restart. Each one must:
+    - pass the guardrails;
+    - return data;
+    - not repeat an existing example;
+    - stay clear of every golden question (not similar, and not able to
+      answer it).
+
+    The same question is then answered from the example with no model call,
+    and similar questions retrieve it as an example.
+- **Cost and latency:**
+  - A question that matches a verified example skips the classification call,
+    so it costs no model call at all.
+  - With `LLM_MERGED_INTENT_PLAN=true`, one call classifies and returns the
+    governed plan, which saves the planning call.
+  - Without compiled SQL, the two model-written candidates are requested at the
+    same time.
+  - Prompts open with fixed text: the governed catalog, then the dataset notes,
+    then the per-question tables. The provider can then reuse the prefix, and
+    `llm_cached_tokens` in the trace shows how much it did.
+  - A used-up daily quota (Gemini free tier: 500 requests per model per day)
+    is reported as `llm_quota_exhausted`, "try again tomorrow", not "busy".
+    The golden runner then stops at once instead of retrying; finish the run
+    with `--resume`.
 
 Larger scales work the same way (`--sf 10` is about 190M rows). The demo schema
 (`dg_*` tables, `semantic/default.yaml`, `scripts/seed_db.py`) is still used by
 the unit tests and CI.
 
 The evaluation sets for TPC-DS:
-- `benchmark/golden.yaml`: 58 cases with reference SQL;
+- `benchmark/golden.yaml`: 116 cases with reference SQL;
 - `benchmark/redteam_tpcds.yaml`: 46 attacks.
 
 The runners pick each suite by the active layer. The demo schema's sets are
@@ -180,6 +278,8 @@ python -m pytest -q                                   # offline: uses the dg_* d
 ruff check .                                          # lint gate used in CI
 python -m scripts.run_benchmark --suite golden        # TPC-DS: 58 questions, results compared with reference SQL
 python -m scripts.run_benchmark --suite golden --provider gemini   # same set on another model
+python -m scripts.run_benchmark --suite golden --provider gemini --resume   # finish a run stopped by the quota
+python -m scripts.compare_runs before.json after.json  # paired comparison of two golden runs
 python -m scripts.run_benchmark --suite redteam       # 46 adversarial cases on TPC-DS, must be 100%
 python -m scripts.release_gate                        # tests + red-team + golden thresholds; exit 0 = may ship
 python -m scripts.load_test --levels 1,2,4,8          # capacity (run the API with RATE_LIMIT_PER_MINUTE=0)
@@ -191,9 +291,30 @@ Results go to `benchmark/results/` (git-ignored). The suite files follow the act
 - questions in eight strata: simple, join, time, ranking, multi-turn,
   ambiguous, out of scope, permission denied;
 - answers compared by result with the reference SQL, where column names may
-  differ and numbers match to 2 decimals.
+  differ and numbers match to 2 decimals. An "analytical" score also accepts
+  an answer that differs only by one NULL group row.
 
-Every reference answer was checked against the TPC-DS data (no ties at Top-N cut-offs). On the free Gemini tier a full run takes ~20 minutes because of the 15 requests/min limit. Extend it with real users' questions and
+Each case gets one of four outcomes:
+- `correct`;
+- `wrong_executed`: SQL ran and gave a wrong answer, or answered what should
+  have been declined. This is the dangerous kind, and the release gate allows
+  at most 3%;
+- `no_answer`: refused, asked to clarify, or took the wrong route without
+  running SQL;
+- `not_run`: a quota or service error that persisted after retries.
+
+A `not_run` case is left out of accuracy. A run with any `not_run` case is
+reported as incomplete and cannot pass the release gate.
+
+On a quota or service error the runner waits (35 s, then 70 s, then 105 s),
+resets the circuit breakers and retries. After 3 cases in a row fail to run
+(usually the daily quota), it stops. The results file is written after every
+case; finish a stopped run later with `--resume`. Caches are off during a run
+(`--use-cache` turns them on). To check whether a change really helped, use
+`python -m scripts.compare_runs before.json after.json`: it lists the cases
+that flipped and gives a paired McNemar p-value.
+
+Every reference answer was checked against the TPC-DS data (no ties at Top-N cut-offs). On the free Gemini tier a full run takes about an hour because of the 15 requests/min limit. Extend it with real users' questions and
 with confirmed thumbs-down cases (`scripts/export_feedback_cases.py`, triaged
 weekly: see `docs/RUNBOOKS.md`).
 
@@ -219,6 +340,8 @@ For reviewed cases, add a read-only `reference_sql` to a benchmark question to c
 | `GUARDRAIL_MODE` | enforce | `report` logs complexity-rule hits (cartesian joins, join count, nesting, person-level caps) without blocking; security rules always enforce |
 | `RATE_LIMIT_PER_MINUTE` / `LLM_MAX_CONCURRENCY` / `DB_MAX_CONCURRENT_QUERIES` | 20 / 2 / 8 | Per-principal rate limit and global concurrency bounds |
 | `LLM_MERGED_INTENT_PLAN` | false | One structured LLM call returns intent and query plan (timed out on qwen2.5:7b; benchmark before enabling) |
+| `SQL_CANDIDATES` | 2 | SQL candidates per question, run side by side and compared; each extra one costs a model call (1 turns it off) |
+| `VERIFIED_EXAMPLES_PATH` | `<layer>.examples.yaml` | Verified-example bank merged into the semantic layer |
 | `LLM_KEEP_ALIVE` / `LLM_NUM_CTX` / `LLM_SQL_MAX_TOKENS` | 30m / 8192 / 512 | Ollama efficiency settings |
 | `SQL_CACHE_SIZE` / `RESULT_CACHE_TTL_SECONDS` / `SCHEMA_CACHE_TTL_SECONDS` | 1000 / 300 / 600 | Validated-SQL cache, result cache and schema refresh (0 disables) |
 | `MAX_SCHEMA_CONTEXT_CHARS` / `HISTORY_MAX_TURNS` | 6000 / 4 | Prompt size budgets |
@@ -296,6 +419,9 @@ python -m scripts.grants --verify --database-url "$OWNER_URL"      # check DB-le
 python -m scripts.grants --apply  --database-url "$OWNER_URL"      # create datagenie_query / datagenie_app grants
 python -m scripts.grants --verify --database-url "$OWNER_URL"      # prove least privilege on the active dataset (rolled back)
 python -m scripts.export_feedback_cases                            # 👎 answers -> review candidates
+python -m scripts.export_feedback_cases --rating up                # 👍 answers -> example candidates
+python -m scripts.promote_reviewed --cases benchmark/feedback_candidates.yaml   # reviewed -> golden (checked)
+python -m scripts.promote_reviewed --examples benchmark/example_candidates.yaml # approved -> verified examples
 ```
 
 In Docker, `data/init/04_grants.sql` (generated by `scripts/grants.py`) gives the API's

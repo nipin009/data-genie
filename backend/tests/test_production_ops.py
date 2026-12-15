@@ -101,10 +101,10 @@ def test_migrations_upgrade_an_old_database_in_place(tmp_path):
                           "created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL, "
                           "pending_clarification TEXT NOT NULL DEFAULT '{}')"))
         conn.execute(text("INSERT INTO datagenie_sessions VALUES ('c1', '2026-01-01', '2026-01-01', '{}')"))
-    assert migrations.migrate(engine) == [1, 2, 3]
+    assert migrations.migrate(engine) == [1, 2, 3, 4]
     assert migrations.migrate(engine) == []  # idempotent
     cols = {c["name"] for c in inspect(engine).get_columns("datagenie_sessions")}
-    assert "owner_id" in cols
+    assert "owner_id" in cols and "title" in cols
     with engine.connect() as conn:
         assert conn.execute(text("SELECT owner_id FROM datagenie_sessions")).scalar() == "local"
     assert migrations.current_version(engine) == migrations.LATEST

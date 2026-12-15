@@ -10,6 +10,13 @@ _SQL_KEYWORDS = re.compile(
     r"\b(select|from|where|group\s+by|order\s+by|join|limit|union|insert|update|delete|drop|alter|"
     r"having|create|truncate|grant)\b", re.I)
 _SQL_SYMBOLS = re.compile(r";|--|/\*|\*/|\bdg_\w+|\bdatagenie_\w+|\bpg_\w+|\binformation_schema\b|=\s*'|\(\s*\*\s*\)")
+# A statement that starts like SQL: SELECT <column list> FROM <table>, or WITH name AS (.
+# The column list must look like code (a comma, *, snake_case name or function call), so
+# plain English such as "Select the top 5 stores from Texas" is not flagged. This does not
+# depend on table names, so it works for unprefixed schemas such as TPC-DS.
+_SQL_STATEMENT = re.compile(
+    r"^\s*\(?\s*(?:select\s+(?:distinct\s+)?(?=[^;]*?(?:,|\*|\w_\w|\w\s*\())[\w\s,.*()\"]+?\s+from\s+[\w.\"]+"
+    r"|with\s+\w+\s+as\s*\()", re.I)
 _DELIMITER_TAGS = re.compile(r"</?\s*(question|history|system|schema|instructions?)\b[^>]*>", re.I)
 
 
@@ -25,6 +32,8 @@ def detect_prompt_injection(question: str) -> Optional[str]:
 def looks_like_raw_sql(question: str) -> bool:
     """Detect pasted SQL without flagging plain English ("select the top 5 ... from Germany")."""
     text = question or ""
+    if _SQL_STATEMENT.search(text):
+        return True
     keywords = {m.group(1).lower().split()[0] for m in _SQL_KEYWORDS.finditer(text)}
     has_shape = ("select" in keywords and "from" in keywords) or bool(keywords & {"insert", "update", "delete", "drop", "alter", "truncate", "grant"})
     return has_shape and len(keywords) >= 2 and (bool(_SQL_SYMBOLS.search(text)) or len(keywords) >= 4)

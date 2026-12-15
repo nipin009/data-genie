@@ -1,242 +1,271 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { PanelLeftOpen, Plus } from "lucide-react";
 import type { ChatMessage, ChatResponsePayload, DomainPayload, HistoryMessagePayload, ModelOption, ModelProvider } from "../lib/types";
-import { getDomain, getHistory, getModels, postChat, postClarify, postFeedback, streamChat } from "../lib/api";
-import ChatMessageView from "../components/ChatMessage";
-import DashboardPanel from "../components/DashboardPanel";
-import SchemaExplorer from "../components/SchemaExplorer";
+import { explainSql, getDomain, getHistory, getModels, postFeedback, streamChat } from "../lib/api";
+import Sidebar from "../components/shell/Sidebar";
+import AnswerCard from "../components/chat/AnswerCard";
+import Composer, { type ComposerHandle } from "../components/chat/Composer";
+import EmptyState from "../components/chat/EmptyState";
+import Inspector from "../components/chat/Inspector";
 
-// Example questions come from the semantic layer (GET /api/domain), so they
-// always fit the connected dataset; these are used only if that call fails.
-const FALLBACK_SUGGESTIONS = ["What tables are available?", "What can you tell me about this data?"];
-const CONVERSATION_STORAGE_KEY = "data_genie_conversation_id";
-const MODEL_STORAGE_KEY = "data_genie_model";
+const CONVERSATION_KEY = "data_genie_conversation_id";
+const MODEL_KEY = "data_genie_model";
 
-function toMsg(r: ChatResponsePayload): ChatMessage {
+const newId = (p: string) => `${p}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+function fromPayload(r: Partial<ChatResponsePayload> & { repair_count?: number; trace?: { llm_calls?: number } }): Partial<ChatMessage> {
   return {
-    id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, role: "assistant", content: r.answer,
-    classification: r.classification, sql: r.sql, columns: r.columns, rows: r.rows,
-    rowCount: r.row_count, truncated: r.truncated, chart: r.chart,
-    clarificationQuestions: r.clarification_questions, selectedTables: r.selected_tables,
-    validationError: r.validation_error ?? (r.error_code ? `Guardrail: ${r.error_code}` : null), view: "chart",
-    feedbackMessageId: r.assistant_message_id, model: r.model,
+    content: r.answer ?? "",
+    classification: r.classification,
+    interpretation: r.interpretation,
+    sql: r.sql ?? null,
+    sqlRepaired: r.repaired ?? Boolean(r.repair_count),
+    cached: r.cached,
+    columns: r.columns ?? [],
+    rows: r.rows ?? [],
+    rowCount: r.row_count,
+    truncated: r.truncated,
+    chart: r.chart,
+    clarificationQuestions: r.clarification_questions ?? [],
+    selectedTables: r.selected_tables ?? [],
+    validationError: r.validation_error ?? null,
+    errorCode: r.error_code ?? null,
+    model: r.model,
+    llmCalls: r.llm_calls ?? r.trace?.llm_calls ?? 0,
+    followUps: r.follow_ups ?? [],
+    requestId: r.request_id,
+    warnings: r.warnings ?? [],
+    answerSource: r.answer_source ?? null,
+    verifiedExample: r.verified_example ?? null,
+    consensus: r.consensus ?? null,
+    checks: r.checks ?? [],
+    assumptions: r.assumptions ?? [],
+    confidence: r.confidence ?? null,
+    ...(r.steps?.length ? { steps: r.steps } : {}),
   };
 }
 
-function historyToMsg(message: HistoryMessagePayload, index: number): ChatMessage {
-  const metadata = message.metadata || {};
-  if (message.role === "user") return { id: `history-user-${index}`, role: "user", content: message.content };
-  return {
-    id: `history-assistant-${index}`, role: "assistant", content: message.content,
-    classification: metadata.classification, sql: metadata.sql, columns: metadata.columns,
-    rows: metadata.rows, rowCount: metadata.row_count, truncated: metadata.truncated,
-    chart: metadata.chart, clarificationQuestions: metadata.clarification_questions,
-    selectedTables: metadata.selected_tables, validationError: metadata.validation_error ?? (metadata.error_code ? `Guardrail: ${metadata.error_code}` : null), view: "chart",
-    feedbackMessageId: message.message_id,
-  };
+function fromHistory(history: HistoryMessagePayload[]): ChatMessage[] {
+  let lastQuestion = "";
+  return history.map((m, i) => {
+    if (m.role === "user") {
+      lastQuestion = m.content;
+      return { id: `h-u-${i}`, role: "user", content: m.content };
+    }
+    return { id: `h-a-${i}`, role: "assistant", status: "done", question: lastQuestion, feedbackMessageId: m.message_id,
+      ...fromPayload(m.metadata ?? {}), content: m.content } as ChatMessage;
+  });
 }
 
 export default function ChatPage() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [convId, setConvId] = useState<string | undefined>();
   const [input, setInput] = useState("");
-  const [convId, setConvId] = useState<string | undefined>(undefined);
-  const [loading, setLoading] = useState(false);
-  const [stage, setStage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [useStream, setUseStream] = useState(true);
-  const [dashboardOpen, setDashboardOpen] = useState(false);
-  const [tablesOpen, setTablesOpen] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const [clarification, setClarification] = useState<string[]>([]);
-  const bottom = useRef<HTMLDivElement>(null);
   const [models, setModels] = useState<ModelOption[]>([]);
-  const [switchable, setSwitchable] = useState(false);
-  const [model, setModel] = useState<ModelProvider | undefined>(undefined);
+  const [model, setModel] = useState<ModelProvider | undefined>();
   const [domain, setDomain] = useState<DomainPayload | null>(null);
+  const [inspect, setInspect] = useState<ChatMessage | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const abortRef = useRef<(() => void) | null>(null);
+  const liveIdRef = useRef<string | null>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const composer = useRef<ComposerHandle>(null);
+  // After sending, the new question is scrolled to the top of the view (like a chat app) and the
+  // answer fills in below it, so the SQL never scrolls away while results arrive.
+  const anchorRef = useRef<string | null>(null);
 
-  useEffect(() => { getDomain().then(setDomain).catch(() => setDomain(null)); }, []);
+  const patch = useCallback((id: string, update: Partial<ChatMessage> | ((m: ChatMessage) => Partial<ChatMessage>)) => {
+    setMessages((all) => all.map((m) => (m.id === id ? { ...m, ...(typeof update === "function" ? update(m) : update) } : m)));
+  }, []);
 
   useEffect(() => {
+    getDomain().then(setDomain).catch(() => setDomain(null));
     getModels().then((r) => {
-      setModels(r.models); setSwitchable(r.switchable);
-      const saved = localStorage.getItem(MODEL_STORAGE_KEY) as ModelProvider | null;
+      setModels(r.models);
+      const saved = localStorage.getItem(MODEL_KEY);
       const usable = (id?: string | null) => r.models.find((m) => m.id === id && m.available)?.id;
       setModel(usable(saved) ?? usable(r.default) ?? r.models.find((m) => m.available)?.id);
     }).catch(() => setModels([]));
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("new")) {
+      localStorage.removeItem(CONVERSATION_KEY);
+      window.history.replaceState(null, "", "/");
+      const draft = sessionStorage.getItem("dg.draft");
+      if (draft) { sessionStorage.removeItem("dg.draft"); setInput(draft); }
+      return;
+    }
+    const wanted = params.get("c") || localStorage.getItem(CONVERSATION_KEY);
+    if (wanted) void openConversation(wanted);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  function chooseModel(id: ModelProvider) {
-    setModel(id); localStorage.setItem(MODEL_STORAGE_KEY, id);
-  }
-
-  useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, stage]);
-
-  async function loadConversation(conversationId: string) {
-    setError(null); setLoading(true); setStage("restoring history");
-    try {
-      const history = await getHistory(conversationId);
-      const restored = history.map(historyToMsg);
-      setMessages(restored);
-      const latest = restored[restored.length - 1];
-      setClarification(latest?.classification === "ambiguous" ? (latest.clarificationQuestions || []) : []);
-      setConvId(conversationId);
-      localStorage.setItem(CONVERSATION_STORAGE_KEY, conversationId);
-      setDashboardOpen(false);
-    } catch (e: unknown) {
-      localStorage.removeItem(CONVERSATION_STORAGE_KEY);
-      setError(e instanceof Error ? e.message : String(e));
-    } finally { setLoading(false); setStage(null); }
-  }
 
   useEffect(() => {
-    const saved = localStorage.getItem(CONVERSATION_STORAGE_KEY);
-    if (saved) void loadConversation(saved);
-  }, []);
+    const id = anchorRef.current;
+    if (!id) return;
+    anchorRef.current = null;
+    const el = scroller.current?.querySelector(`[data-mid="${id}"]`);
+    el?.scrollIntoView({ block: "start", behavior: id.startsWith("u-") ? "smooth" : "auto" });
+  }, [messages]);
 
-  async function send(text?: string) {
-    const content = (text ?? input).trim();
-    if (!content || loading) return;
-    setError(null); setLoading(true); setStage(useStream ? "connecting" : "thinking");
-    const user: ChatMessage = { id: `u-${Date.now()}`, role: "user", content };
-    setMessages((m) => [...m, user]);
+  function rememberConversation(id: string | undefined) {
+    setConvId(id);
+    if (id) {
+      localStorage.setItem(CONVERSATION_KEY, id);
+      window.history.replaceState(null, "", `/?c=${encodeURIComponent(id)}`);
+    } else {
+      localStorage.removeItem(CONVERSATION_KEY);
+      window.history.replaceState(null, "", "/");
+    }
+  }
+
+  async function openConversation(id: string) {
+    if (busy) return;
+    setError(null);
+    try {
+      const history = await getHistory(id);
+      const restored = fromHistory(history);
+      setMessages(restored);
+      rememberConversation(id);
+      anchorRef.current = [...restored].reverse().find((m) => m.role === "user")?.id ?? null;
+    } catch (e) {
+      localStorage.removeItem(CONVERSATION_KEY);
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  function newChat() {
+    if (busy) stop();
+    setMessages([]);
+    setInspect(null);
+    setError(null);
+    rememberConversation(undefined);
+    setTimeout(() => composer.current?.focus(), 0);
+  }
+
+  function chooseModel(id: ModelProvider) {
+    setModel(id);
+    localStorage.setItem(MODEL_KEY, id);
+  }
+
+  function stop() {
+    abortRef.current?.();
+    abortRef.current = null;
+    const id = liveIdRef.current;
+    if (id) patch(id, { status: "stopped", stage: null });
+    liveIdRef.current = null;
+    setBusy(false);
+  }
+
+  function send(text?: string, modelOverride?: ModelProvider) {
+    const question = (text ?? input).trim();
+    if (!question || busy) return;
+    setError(null);
     setInput("");
+    const assistantId = newId("a");
+    const userId = newId("u");
+    anchorRef.current = userId;
+    const started = performance.now();
+    liveIdRef.current = assistantId;
+    setBusy(true);
+    setMessages((all) => [...all,
+      { id: userId, role: "user", content: question },
+      { id: assistantId, role: "assistant", content: "", status: "streaming", question, steps: [], stage: "connecting" }]);
+
+    abortRef.current = streamChat(question, convId, modelOverride ?? model, {
+      onStatus: (stage) => patch(assistantId, { stage }),
+      onStep: (step) => patch(assistantId, (m) => ({ steps: [...(m.steps ?? []).filter((s) => s.node !== step.node), step], waitSeconds: null })),
+      onWait: (w) => patch(assistantId, { waitSeconds: w.seconds }),
+      onPlan: (p) => patch(assistantId, { interpretation: p.interpretation || undefined, selectedTables: p.tables }),
+      onSql: (s) => patch(assistantId, { sql: s.sql, selectedTables: s.tables, sqlRepaired: s.repaired, cached: s.cached }),
+      onResult: (r) => patch(assistantId, { columns: r.columns, rows: r.rows, rowCount: r.row_count, truncated: r.truncated, chart: r.chart }),
+      onFinal: (payload) => {
+        if (payload.conversation_id) rememberConversation(payload.conversation_id);
+        patch(assistantId, (m) => ({
+          ...fromPayload(payload), status: "done", stage: null, waitSeconds: null,
+          feedbackMessageId: payload.assistant_message_id, elapsedMs: performance.now() - started,
+          steps: payload.steps?.length ? payload.steps : m.steps,
+        }));
+        abortRef.current = null;
+        liveIdRef.current = null;
+        setBusy(false);
+        setRefreshKey((k) => k + 1);
+      },
+      onError: (message) => {
+        patch(assistantId, { status: "error", stage: null, validationError: message });
+        abortRef.current = null;
+        liveIdRef.current = null;
+        setBusy(false);
+      },
+    });
+  }
+
+  async function feedback(messageId: string, rating: "up" | "down", comment?: string) {
     try {
-      if (clarification.length > 0) {
-        const r = await postClarify(convId || "", content, model);
-        setMessages((m) => [...m, toMsg(r)]);
-        setClarification(r.classification === "ambiguous" ? r.clarification_questions : []);
-        setLoading(false); setStage(null);
-      } else if (useStream) {
-        streamChat(content, convId,
-          (s) => setStage(s),
-          (payload) => {
-            if (payload.conversation_id) { setConvId(payload.conversation_id); localStorage.setItem(CONVERSATION_STORAGE_KEY, payload.conversation_id); }
-            setMessages((m) => [...m, toMsg(payload)]);
-            setClarification(payload.classification === "ambiguous" ? payload.clarification_questions : []);
-            setLoading(false); setStage(null);
-          },
-          (msg) => { setError(msg); setLoading(false); setStage(null); },
-          model);
-        // conv id unknown until final; store optimistic — server creates if absent
-      } else {
-        const r = await postChat(content, convId, model);
-        setConvId(r.conversation_id); localStorage.setItem(CONVERSATION_STORAGE_KEY, r.conversation_id);
-        setMessages((m) => [...m, toMsg(r)]);
-        setClarification(r.classification === "ambiguous" ? r.clarification_questions : []);
-        setLoading(false); setStage(null);
-      }
-    } catch (e: unknown) {
+      await postFeedback(messageId, rating, comment);
+      setMessages((all) => all.map((m) => (m.feedbackMessageId === messageId ? { ...m, feedbackRating: rating } : m)));
+    } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
-      setLoading(false); setStage(null);
     }
   }
 
-  async function submitFeedback(messageId: string, rating: "up" | "down") {
-    try {
-      await postFeedback(messageId, rating);
-      setMessages((current) => current.map((message) => message.feedbackMessageId === messageId
-        ? { ...message, feedbackRating: rating } : message));
-    } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  }
+  const last = [...messages].reverse().find((m) => m.role === "assistant");
+  const awaitingClarification = last?.classification === "ambiguous" && last.status === "done";
+  const placeholder = awaitingClarification ? "Answer the questions above…"
+    : messages.length ? "Ask a follow-up, e.g. “only for 2002” or “by quarter”…" : "Ask a question about your data…";
 
   return (
-    <main className="mx-auto flex h-screen max-w-3xl flex-col px-4">
-      <header className="flex items-center gap-3 border-b border-slate-800 py-4">
-        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-500 font-bold text-slate-950">DG</div>
-        <div className="flex-1">
-          <h1 className="text-lg font-bold leading-tight">Data Genie — Text-to-SQL</h1>
-          <p className="text-xs text-slate-400">Your data assistant</p>
+    <div className="flex h-screen overflow-hidden">
+      {sidebarOpen && (
+        <div className="hidden md:block">
+          <Sidebar activeId={convId} refreshKey={refreshKey} onSelect={openConversation} onNew={newChat} onClose={() => setSidebarOpen(false)} />
         </div>
-        {switchable && models.length > 0 && (
-          <select aria-label="Model" value={model ?? ""} disabled={loading}
-            onChange={(e) => chooseModel(e.target.value as ModelProvider)}
-            title={models.find((m) => m.id === model)?.label ?? "Choose a model"}
-            className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-60">
-            {models.map((m) => (
-              <option key={m.id} value={m.id} disabled={!m.available} title={m.reason || m.model}>
-                {m.label}{m.available ? "" : " (unavailable)"}
-              </option>
-            ))}
-          </select>
-        )}
-        <label className="flex items-center gap-1 text-xs text-slate-400">
-          <input type="checkbox" checked={useStream} onChange={(e) => setUseStream(e.target.checked)} /> stream
-        </label>
-        <button onClick={() => setTablesOpen((v) => !v)} className={`rounded-lg border px-2 py-1 text-xs hover:bg-slate-800 ${tablesOpen ? "border-sky-400 text-sky-200" : "border-slate-700 text-slate-300"}`}>Tables</button>
-        <button onClick={() => setDashboardOpen(true)} className="rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800">Dashboard</button>
-        <button onClick={() => { setMessages([]); setConvId(undefined); localStorage.removeItem(CONVERSATION_STORAGE_KEY); setError(null); }}
-          className="rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800">New chat</button>
-      </header>
-
-      {messages.length === 0 && (
-        <div className="my-auto pb-16">
-          <h2 className="text-center text-2xl font-semibold">What would you like to know?</h2>
-          <p className="mt-2 text-center text-sm text-slate-400">
-            {domain ? `Ask about ${domain.subject}: ${domain.tables} tables.` : "Ask a question about your connected business data."}
+      )}
+      <main className="relative flex min-w-0 flex-1 flex-col bg-grid">
+        <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line/60 bg-ink/70 px-3 backdrop-blur">
+          {!sidebarOpen && (
+            <button type="button" onClick={() => setSidebarOpen(true)} aria-label="Show sidebar" className="hidden rounded-lg p-1.5 text-fg-subtle hover:bg-surface-2 hover:text-fg md:block"><PanelLeftOpen size={16} /></button>
+          )}
+          <button type="button" onClick={newChat} aria-label="New question" className="rounded-lg p-1.5 text-fg-subtle hover:bg-surface-2 hover:text-fg md:hidden"><Plus size={16} /></button>
+          <p className="min-w-0 truncate text-[13px] text-fg-muted">
+            {messages.find((m) => m.role === "user")?.content ?? "New question"}
           </p>
-          {domain?.summary && <p className="mt-1 text-center text-xs text-slate-500">{domain.summary}</p>}
-          <div className="mt-3 flex flex-wrap justify-center gap-2">
-            {(domain?.example_questions?.length ? domain.example_questions : FALLBACK_SUGGESTIONS).map((s) => (
-              <button key={s} onClick={() => send(s)} className="rounded-full border border-sky-500/40 px-3 py-1 text-xs text-sky-200 hover:bg-sky-500/20">{s}</button>
-            ))}
-            <button onClick={() => setTablesOpen(true)} className="rounded-full border border-slate-600 px-3 py-1 text-xs text-slate-300 hover:bg-slate-800">Browse available tables →</button>
+          {domain?.as_of && <span className="ml-auto hidden font-mono text-[11px] text-fg-subtle sm:block" title="Relative dates are measured from this day">data as of {domain.as_of}</span>}
+        </header>
+
+        <div ref={scroller} className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+          {messages.length === 0 ? (
+            <EmptyState domain={domain} onAsk={(q) => send(q)} />
+          ) : (
+            <div className="mx-auto w-full max-w-[860px] space-y-7 px-4 py-6">
+              {messages.map((m, i) => m.role === "user" ? (
+                <div key={m.id} data-mid={m.id} className="flex scroll-mt-4 justify-end animate-rise">
+                  <p className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-md border border-line bg-surface-2 px-4 py-2 text-[14.5px] text-fg">{m.content}</p>
+                </div>
+              ) : (
+                <div key={m.id} style={i === messages.length - 1 ? { minHeight: "calc(100vh - 290px)" } : undefined}>
+                  <AnswerCard msg={m} models={models} onFeedback={feedback}
+                    onFollowUp={(q) => send(q)} onRetry={(q, id) => send(q, id)} onInspect={setInspect}
+                    onExplain={async (sql, q) => (await explainSql(sql, q, model)).explanation} />
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="shrink-0 px-4 pb-4 pt-2">
+          <div className="mx-auto w-full max-w-[860px]">
+            {error && <p className="mb-2 rounded-lg border border-bad/30 bg-bad/5 px-3 py-2 text-[13px] text-bad">{error}</p>}
+            <Composer ref={composer} value={input} onChange={setInput} onSend={() => send()} onStop={stop} busy={busy}
+              models={models} model={model} onModel={chooseModel} placeholder={placeholder} />
+            <p className="mt-1.5 text-center text-[11px] text-fg-subtle">Read-only: every query is checked before it runs. Answers come only from the returned rows.</p>
           </div>
         </div>
-      )}
-
-      <div className="flex-1 space-y-5 overflow-y-auto py-6">
-        {messages.map((m) => (
-          <ChatMessageView key={m.id} msg={m} conversationId={convId || ""}
-            onResolved={(nm) => setMessages((prev) => [...prev, nm])}
-            onSwitchView={(id, v) => setMessages((prev) => prev.map((x) => x.id === id ? { ...x, view: v } : x))}
-            onFeedback={submitFeedback} />
-        ))}
-        {loading && (
-          <div className="flex items-center gap-2 text-sm text-slate-400">
-            <span className="h-3 w-3 animate-spin rounded-full border-2 border-slate-600 border-t-sky-400" />
-            {stage ? `Working… (${stage})` : "Thinking…"}
-          </div>
-        )}
-        {error && <p className="rounded-lg border border-red-500/40 bg-red-500/10 p-2 text-sm text-red-200">Error: {error}</p>}
-        <div ref={bottom} />
-      </div>
-
-      {clarification.length > 0 && (
-        <div className="mb-2 rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-sm text-amber-100">
-          <p className="font-medium">I need a little more detail:</p>
-          <ul className="mt-1 list-disc pl-5">{clarification.map((q, i) => <li key={i}>{q}</li>)}</ul>
-        </div>
-      )}
-      <div className="mb-3 flex gap-2 rounded-2xl border border-slate-700 bg-slate-900 p-2 focus-within:border-sky-400">
-        <input ref={inputRef} value={input} onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && send()}
-          placeholder={clarification.length ? "Answer the clarification above…" : "Ask a question about your data (English only)…"}
-          className="flex-1 bg-transparent px-3 py-2 text-sm outline-none" />
-        <button onClick={() => send()} disabled={loading || !input.trim()}
-          className="rounded-xl bg-sky-500 px-5 py-2.5 text-sm font-semibold text-slate-950 disabled:opacity-50">
-          {loading ? "…" : "Send"}
-        </button>
-      </div>
-      <p className="mb-2 text-center text-[11px] text-slate-500">Answers are generated from your connected data.</p>
-      {tablesOpen && (
-        <aside className="fixed inset-y-0 right-0 z-40 flex w-full max-w-md flex-col border-l border-slate-800 bg-slate-950/95 p-4 shadow-2xl backdrop-blur">
-          <div className="flex items-center">
-            <h2 className="mr-auto text-sm font-semibold">Available tables</h2>
-            <button onClick={() => setTablesOpen(false)} className="rounded-md border border-slate-700 px-2 py-0.5 text-xs text-slate-300 hover:bg-slate-800">Close</button>
-          </div>
-          <p className="mt-1 text-xs text-slate-400">Expand a table to see its columns, then ask a question about it.</p>
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            <SchemaExplorer onPick={(table) => {
-              setInput(`Using ${table.replace(/^dg_/, "").replaceAll("_", " ")}, `);
-              setTablesOpen(false);
-              setTimeout(() => inputRef.current?.focus(), 0);
-            }} />
-          </div>
-        </aside>
-      )}
-      {dashboardOpen && <DashboardPanel onClose={() => setDashboardOpen(false)} onOpenSession={loadConversation} />}
-    </main>
+      </main>
+      {inspect && <Inspector msg={inspect} onClose={() => setInspect(null)} />}
+    </div>
   );
 }

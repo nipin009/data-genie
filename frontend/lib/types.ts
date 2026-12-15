@@ -1,9 +1,11 @@
-export type ChartType = "bar" | "line" | "pie" | "table" | "none";
+export type ChartType = "bar" | "line" | "area" | "pie" | "kpi" | "table" | "none";
 
 export interface ChartSpec {
   type: ChartType;
   x?: string | null;
   y?: string | null;
+  ys?: string[];
+  series?: string | null;
   reason?: string | null;
 }
 
@@ -19,24 +21,75 @@ export interface SchemaPayload {
   join_edges: Array<{ from_table: string; from_col: string; to_table: string; to_col: string }>;
 }
 
+export type Row = Record<string, unknown>;
+
+export interface Step {
+  node: string;
+  label: string;
+  ms?: number | null;
+  ok?: boolean;
+}
+
+export type MessageStatus = "streaming" | "done" | "error" | "stopped";
+
+/** Where the SQL that answered came from. */
+export type AnswerSource = "verified" | "compiled" | "generated" | "cached";
+
+export interface Consensus {
+  candidates: number;
+  agree: boolean | null;
+  chosen: AnswerSource;
+  /** Present when candidates disagreed: how the other one read the question. */
+  alternative?: { source: AnswerSource; reading: string; row_count: number; sql?: string } | null;
+}
+
+export interface ResultCheck {
+  code: string;
+  message: string;
+}
+
+export interface Confidence {
+  level: "high" | "medium" | "low";
+  reasons: string[];
+}
+
 export interface ChatMessage {
   id: string;
-  model?: string | null;
   role: "user" | "assistant";
   content: string;
+  status?: MessageStatus;
+  question?: string;
+  model?: string | null;
   classification?: string;
+  interpretation?: string;
   sql?: string | null;
+  sqlRepaired?: boolean;
+  cached?: boolean;
   columns?: string[];
-  rows?: Record<string, unknown>[];
+  rows?: Row[];
   rowCount?: number;
   truncated?: boolean;
   chart?: ChartSpec;
   clarificationQuestions?: string[];
   selectedTables?: string[];
   validationError?: string | null;
+  errorCode?: string | null;
   feedbackMessageId?: string | null;
   feedbackRating?: "up" | "down";
-  view?: "chart" | "table";
+  steps?: Step[];
+  stage?: string | null;
+  waitSeconds?: number | null;
+  llmCalls?: number;
+  followUps?: string[];
+  requestId?: string | null;
+  elapsedMs?: number;
+  warnings?: string[];
+  answerSource?: AnswerSource | null;
+  verifiedExample?: string | null;
+  consensus?: Consensus | null;
+  checks?: ResultCheck[];
+  assumptions?: string[];
+  confidence?: Confidence | null;
 }
 
 export interface ChatResponsePayload {
@@ -45,7 +98,7 @@ export interface ChatResponsePayload {
   answer: string;
   sql?: string | null;
   columns: string[];
-  rows: Record<string, unknown>[];
+  rows: Row[];
   row_count: number;
   truncated: boolean;
   chart: ChartSpec;
@@ -58,17 +111,29 @@ export interface ChatResponsePayload {
   request_id?: string | null;
   model?: string | null;
   assistant_message_id?: string | null;
+  interpretation?: string;
+  steps?: Step[];
+  llm_calls?: number;
+  repaired?: boolean;
+  follow_ups?: string[];
+  answer_source?: AnswerSource | null;
+  verified_example?: string | null;
+  consensus?: Consensus | null;
+  checks?: ResultCheck[];
+  assumptions?: string[];
+  confidence?: Confidence | null;
 }
 
 export interface HistoryMessagePayload {
   message_id?: string | null;
   role: "user" | "assistant";
   content: string;
-  metadata?: Partial<ChatResponsePayload> | null;
+  metadata?: (Partial<ChatResponsePayload> & { repair_count?: number; trace?: { llm_calls?: number } }) | null;
 }
 
-export interface DashboardSession {
+export interface Conversation {
   conversation_id: string;
+  title: string;
   created_at: string;
   updated_at: string;
   message_count: number;
@@ -93,12 +158,12 @@ export interface DashboardMetrics {
   failed_requests: number;
   failure_rate: number;
   avg_latency_ms: number | null;
+  p50_latency_ms?: number | null;
   p95_latency_ms: number | null;
   classification_counts: Record<string, number>;
   positive_feedback: number;
   negative_feedback: number;
   feedback_score: number | null;
-  p50_latency_ms?: number | null;
   blocked_by_code?: Record<string, number>;
   block_rate?: number;
   guardrail_events?: Record<string, number>;
@@ -106,6 +171,51 @@ export interface DashboardMetrics {
   cache_hit_rate?: number;
   avg_llm_calls?: number | null;
   node_latency_ms?: Record<string, { p50: number | null; p95: number | null }>;
+}
+
+export interface AnalyticsPoint {
+  bucket: string;
+  requests: number;
+  failures: number;
+  blocked: number;
+  failure_rate: number;
+  p50_latency_ms: number | null;
+  p95_latency_ms: number | null;
+}
+
+export interface ModelStats {
+  model: string;
+  requests: number;
+  failures: number;
+  blocked: number;
+  failure_rate: number;
+  p50_latency_ms: number | null;
+  p95_latency_ms: number | null;
+  avg_llm_calls: number | null;
+  feedback_up: number;
+  feedback_down: number;
+  feedback_score: number | null;
+}
+
+export interface AnalyticsPayload {
+  bucket: "day" | "hour";
+  window_requests: number;
+  timeseries: AnalyticsPoint[];
+  by_model: ModelStats[];
+  top_tables: Array<{ table: string; count: number }>;
+}
+
+export interface FreshnessEntry {
+  table: string;
+  column?: string | null;
+  latest_value?: string | null;
+  status: "ok" | "empty" | "no_temporal_column" | "unavailable" | string;
+}
+
+export interface KillSwitchState {
+  enabled: boolean;
+  reason?: string;
+  [key: string]: unknown;
 }
 
 export type ModelProvider = "ollama" | "gemini";
@@ -119,6 +229,12 @@ export interface ModelOption {
   default: boolean;
 }
 
+export interface ModelsPayload {
+  default: ModelProvider | "none";
+  switchable: boolean;
+  models: ModelOption[];
+}
+
 export interface DomainPayload {
   name: string;
   subject: string;
@@ -126,10 +242,4 @@ export interface DomainPayload {
   example_questions: string[];
   tables: number;
   as_of: string | null;
-}
-
-export interface ModelsPayload {
-  default: ModelProvider | "none";
-  switchable: boolean;
-  models: ModelOption[];
 }

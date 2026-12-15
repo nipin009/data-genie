@@ -20,6 +20,8 @@ class ChartSpec(BaseModel):
     type: str = "table"
     x: Optional[str] = None
     y: Optional[str] = None
+    ys: List[str] = []              # every measure to plot (y is the first, kept for older clients)
+    series: Optional[str] = None    # column whose values become separate lines/bars
     reason: Optional[str] = None
 
 
@@ -42,6 +44,25 @@ class ChatResponse(BaseModel):
     request_id: Optional[str] = None
     model: Optional[str] = None  # provider:model that answered; None when no model was needed
     assistant_message_id: Optional[str] = None
+    # Presentation extras for the chat UI (derived, never new claims about the data).
+    interpretation: str = ""                     # how the question was read, e.g. "revenue · by year"
+    steps: List[Dict[str, Any]] = []             # [{"node", "label", "ms"}] in workflow order
+    llm_calls: int = 0
+    repaired: bool = False
+    follow_ups: List[str] = []
+    # Where the SQL came from: "verified" (a curated example), "compiled" (built by code from the
+    # governed semantic model), "cached" or "generated" (written by the model).
+    answer_source: Optional[str] = None
+    verified_example: Optional[str] = None  # the verified example's question, when answer_source is "verified"
+    # SQL candidates compared for this answer: {candidates, agree, chosen, alternative:
+    # {source, reading, row_count, sql}} when they disagreed; None with a single candidate.
+    consensus: Optional[Dict[str, Any]] = None
+    # Checks on the result ({code, message}: empty-result diagnosis, impossible values,
+    # fewer groups than asked), the assumptions the answer took, and how far to trust it
+    # ({level: high|medium|low, reasons}).
+    checks: List[Dict[str, str]] = Field(default_factory=list)
+    assumptions: List[str] = Field(default_factory=list)
+    confidence: Optional[Dict[str, Any]] = None
 
 
 class FeedbackRequest(BaseModel):
@@ -85,3 +106,13 @@ class MutationConfirmResponse(BaseModel):
     status: str
     rows_affected: Optional[int] = None
     message: str
+
+
+class ExplainSqlRequest(BaseModel):
+    sql: str = Field(..., min_length=1, max_length=8000)
+    question: str = Field("", max_length=2000)
+    model: Optional[Literal["ollama", "gemini"]] = None
+
+
+class RenameConversationRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)

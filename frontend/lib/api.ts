@@ -1,127 +1,116 @@
-import type { ChatResponsePayload, DashboardLog, DashboardMetrics, DashboardSession, HistoryMessagePayload, ModelProvider, ModelsPayload, SchemaPayload, DomainPayload } from "./types";
+import type {
+  AnalyticsPayload, ChatResponsePayload, Conversation, DashboardLog, DashboardMetrics, DomainPayload,
+  FreshnessEntry, HistoryMessagePayload, KillSwitchState, ModelProvider, ModelsPayload, Row, SchemaPayload, ChartSpec, Step,
+} from "./types";
 
 // Same-origin: requests go to this app's /api/* proxy (app/api/[...path]/route.ts),
 // which forwards them to the API with the user's identity. No key is ever in the bundle.
-const API_BASE = "";
-const headers = (): Record<string, string> => ({ "Content-Type": "application/json" });
-const authHeaders = (): Record<string, string> => ({});
+const JSON_HEADERS = { "Content-Type": "application/json" };
 
-export async function postChat(message: string, conversationId?: string, model?: ModelProvider): Promise<ChatResponsePayload> {
-  const res = await fetch(`${API_BASE}/api/chat`, {
-    method: "POST",
-    headers: headers(),
-    body: JSON.stringify({ message, conversation_id: conversationId, model }),
-  });
-  if (!res.ok) throw new Error(`Chat failed: ${res.status} ${await res.text()}`);
+async function failure(res: Response, what: string): Promise<Error> {
+  let detail = "";
+  try {
+    const body = await res.json();
+    detail = typeof body?.detail === "string" ? body.detail : JSON.stringify(body?.detail ?? body);
+  } catch {
+    detail = await res.text().catch(() => "");
+  }
+  return new Error(`${what} (${res.status})${detail ? `: ${detail}` : ""}`);
+}
+
+async function getJson<T>(path: string, what: string): Promise<T> {
+  const res = await fetch(path, { cache: "no-store" });
+  if (!res.ok) throw await failure(res, what);
   return res.json();
 }
 
-export async function postClarify(conversationId: string, answers: string, model?: ModelProvider): Promise<ChatResponsePayload> {
-  const res = await fetch(`${API_BASE}/api/clarify`, {
-    method: "POST",
-    headers: headers(),
-    body: JSON.stringify({ conversation_id: conversationId, answers, model }),
-  });
-  if (!res.ok) throw new Error(`Clarify failed: ${res.status} ${await res.text()}`);
+async function sendJson<T>(method: string, path: string, body: unknown, what: string): Promise<T> {
+  const res = await fetch(path, { method, headers: JSON_HEADERS, body: body === undefined ? undefined : JSON.stringify(body) });
+  if (!res.ok) throw await failure(res, what);
   return res.json();
 }
 
-export async function postFeedback(messageId: string, rating: "up" | "down", comment?: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/feedback`, {
-    method: "POST", headers: headers(), body: JSON.stringify({ message_id: messageId, rating, comment }),
-  });
-  if (!res.ok) throw new Error(`Feedback failed: ${res.status} ${await res.text()}`);
+export const getDomain = () => getJson<DomainPayload>("/api/domain", "Could not load dataset info");
+export const getModels = () => getJson<ModelsPayload>("/api/models", "Could not load models");
+export const getSchema = () => getJson<SchemaPayload>("/api/schema", "Could not load schema");
+export const getHistory = async (cid: string) =>
+  (await getJson<{ messages: HistoryMessagePayload[] }>(`/api/history/${encodeURIComponent(cid)}`, "Could not load the conversation")).messages || [];
+export const listConversations = async () =>
+  (await getJson<{ conversations: Conversation[] }>("/api/conversations", "Could not load conversations")).conversations || [];
+export const renameConversation = (cid: string, title: string) =>
+  sendJson("PATCH", `/api/conversations/${encodeURIComponent(cid)}`, { title }, "Could not rename");
+export const deleteConversation = (cid: string) =>
+  sendJson("DELETE", `/api/conversations/${encodeURIComponent(cid)}`, undefined, "Could not delete");
+export const postFeedback = (messageId: string, rating: "up" | "down", comment?: string) =>
+  sendJson("POST", "/api/feedback", { message_id: messageId, rating, comment }, "Feedback failed");
+/** Admin only: the answer's question and SQL join the verified examples (the server checks them first). */
+export const addVerifiedExample = (messageId: string, question?: string) =>
+  sendJson<{ status: string; example: { question: string } }>("POST", "/api/admin/verified-examples",
+    { message_id: messageId, question }, "Not saved");
+export const explainSql = (sql: string, question: string, model?: ModelProvider) =>
+  sendJson<{ explanation: string }>("POST", "/api/explain-sql", { sql, question, model }, "Could not explain the query");
+
+export const getMetrics = () => getJson<DashboardMetrics>("/api/dashboard/metrics", "Could not load metrics");
+export const getAnalytics = (bucket: "day" | "hour") =>
+  getJson<AnalyticsPayload>(`/api/dashboard/analytics?bucket=${bucket}`, "Could not load analytics");
+export const getLogs = async () => (await getJson<{ logs: DashboardLog[] }>("/api/dashboard/logs?limit=200", "Could not load requests")).logs || [];
+export const getFreshness = async () => (await getJson<{ tables: FreshnessEntry[] }>("/api/data-freshness", "Could not load data freshness")).tables || [];
+export const getKillSwitch = () => getJson<KillSwitchState>("/api/admin/kill-switch", "Could not load the kill switch");
+export const setKillSwitch = (enabled: boolean | null, reason: string) =>
+  sendJson<KillSwitchState>("POST", "/api/admin/kill-switch", { enabled, reason }, "Could not change the kill switch");
+
+export interface StreamHandlers {
+  onStatus?: (stage: string) => void;
+  onStep?: (step: Step) => void;
+  onPlan?: (plan: { interpretation: string; tables: string[] }) => void;
+  onSql?: (sql: { sql: string; tables: string[]; repaired: boolean; cached: boolean }) => void;
+  onResult?: (result: { columns: string[]; rows: Row[]; row_count: number; truncated: boolean; chart: ChartSpec }) => void;
+  onWait?: (wait: { reason: string; seconds: number }) => void;
+  onFinal: (payload: ChatResponsePayload) => void;
+  onError: (message: string) => void;
 }
 
-export async function getDashboardSessions(): Promise<DashboardSession[]> {
-  const res = await fetch(`${API_BASE}/api/dashboard/sessions`, { headers: authHeaders() });
-  if (!res.ok) throw new Error(`Could not load sessions: ${res.status}`);
-  return (await res.json()).sessions || [];
-}
-
-export async function getDashboardLogs(): Promise<DashboardLog[]> {
-  const res = await fetch(`${API_BASE}/api/dashboard/logs`, { headers: authHeaders() });
-  if (!res.ok) throw new Error(`Could not load logs: ${res.status}`);
-  return (await res.json()).logs || [];
-}
-
-export async function getDashboardMetrics(): Promise<DashboardMetrics> {
-  const res = await fetch(`${API_BASE}/api/dashboard/metrics`, { headers: authHeaders() });
-  if (!res.ok) throw new Error(`Could not load monitoring metrics: ${res.status}`);
-  return res.json();
-}
-
-export async function getHistory(conversationId: string): Promise<HistoryMessagePayload[]> {
-  const res = await fetch(`${API_BASE}/api/history/${encodeURIComponent(conversationId)}`, { headers: authHeaders() });
-  if (!res.ok) throw new Error(`Could not load chat history: ${res.status}`);
-  return (await res.json()).messages || [];
-}
-
-export async function getDomain(): Promise<DomainPayload> {
-  const res = await fetch(`${API_BASE}/api/domain`, { headers: authHeaders() });
-  if (!res.ok) throw new Error(`Could not load dataset info: ${res.status}`);
-  return res.json();
-}
-
-export async function getModels(): Promise<ModelsPayload> {
-  const res = await fetch(`${API_BASE}/api/models`, { headers: authHeaders() });
-  if (!res.ok) throw new Error(`Could not load models: ${res.status}`);
-  return res.json();
-}
-
-export async function getSchema(): Promise<SchemaPayload> {
-  const res = await fetch(`${API_BASE}/api/schema`, { headers: authHeaders() });
-  if (!res.ok) throw new Error(`Could not load schema: ${res.status}`);
-  return res.json();
-}
-
-/** SSE streaming variant: calls onStatus(stage) then onDone(payload). */
-export function streamChat(
-  message: string,
-  conversationId: string | undefined,
-  onStatus: (stage: string) => void,
-  onDone: (payload: ChatResponsePayload) => void,
-  onError: (msg: string) => void,
-  model?: ModelProvider
-) {
-  fetch(`${API_BASE}/api/chat/stream`, {
-    method: "POST",
-    headers: headers(),
-    body: JSON.stringify({ message, conversation_id: conversationId, model }),
-  }).then(async (res) => {
-    if (!res.ok || !res.body) throw new Error(`Stream failed: ${res.status} ${res.body ? await res.text() : ""}`.trim());
+/** Ask a question over server-sent events. Returns an abort function (Stop button). */
+export function streamChat(message: string, conversationId: string | undefined, model: ModelProvider | undefined,
+  handlers: StreamHandlers): () => void {
+  const controller = new AbortController();
+  let finished = false;
+  (async () => {
+    const res = await fetch("/api/chat/stream", {
+      method: "POST", headers: JSON_HEADERS, signal: controller.signal,
+      body: JSON.stringify({ message, conversation_id: conversationId, model }),
+    });
+    if (!res.ok || !res.body) throw await failure(res, "The question could not be sent");
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
-    let buf = "";
-    while (true) {
+    let buffer = "";
+    for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const parts = buf.split("\n\n");
-      buf = parts.pop() || "";
-      for (const part of parts) {
-        const m = part.match(/event:\s*(\w+)\s*\ndata:\s*([\s\S]*)/);
-        if (!m) continue;
-        const [, evt, data] = m;
-        try {
-          const json = JSON.parse(data);
-          if (evt === "status") onStatus(json.stage);
-          else if (evt === "final") onDone(json as ChatResponsePayload);
-          else if (evt === "error") onError(json.message || "stream error");
-        } catch { /* ignore partial */ }
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() || "";
+      for (const block of blocks) {
+        const match = block.match(/event:\s*(\w+)\s*\ndata:\s*([\s\S]*)/);
+        if (!match) continue;
+        let data: any;
+        try { data = JSON.parse(match[2]); } catch { continue; }
+        switch (match[1]) {
+          case "status": handlers.onStatus?.(data.stage); break;
+          case "step": handlers.onStep?.(data); break;
+          case "plan": handlers.onPlan?.(data); break;
+          case "sql": handlers.onSql?.(data); break;
+          case "result": handlers.onResult?.(data); break;
+          case "wait": handlers.onWait?.(data); break;
+          case "final": finished = true; handlers.onFinal(data); break;
+          case "error": finished = true; handlers.onError(data.message || "The workflow failed."); break;
+        }
       }
     }
-  }).catch((e) => onError(String(e)));
-}
-
-export function downloadCsv(columns: string[], rows: Record<string, unknown>[]) {
-  const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-  const csv = [columns.join(","), ...rows.map((r) => columns.map((c) => esc(r[c])).join(","))].join("\n");
-  const blob = new Blob([csv], { type: "text/csv" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "results.csv";
-  a.click();
-  URL.revokeObjectURL(url);
+    if (!finished) handlers.onError("The connection closed before the answer arrived.");
+  })().catch((e: unknown) => {
+    if (controller.signal.aborted) return;
+    handlers.onError(e instanceof Error ? e.message : String(e));
+  });
+  return () => controller.abort();
 }

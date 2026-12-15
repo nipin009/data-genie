@@ -48,7 +48,19 @@ def main():
     ap.add_argument("--ids", default="", help="Comma-separated case ids to run (golden suite).")
     ap.add_argument("--temporary-sqlite", action="store_true",
                     help="Run against a disposable seeded SQLite database; useful for CI and local checks.")
+    ap.add_argument("--resume", action="store_true",
+                    help="Golden: keep finished cases from --output (same provider) and run only the rest.")
+    ap.add_argument("--retries", type=int, default=3,
+                    help="Golden: retries per case after a quota or service error (default 3).")
+    ap.add_argument("--backoff", type=float, default=35.0,
+                    help="Golden: seconds before the first retry; grows linearly (default 35).")
+    ap.add_argument("--use-cache", action="store_true",
+                    help="Golden: keep the SQL and result caches on (off by default, so each case measures "
+                         "the current pipeline).")
     args = ap.parse_args()
+    if args.resume and args.ids:
+        ap.error("--resume finishes a whole run; use --ids without --resume (and a separate --output) "
+                 "to re-run chosen cases")
     if not args.output:
         results_dir = os.path.join(os.path.dirname(__file__), "..", "benchmark", "results")
         os.makedirs(results_dir, exist_ok=True)
@@ -77,14 +89,29 @@ def main():
         reset_schema_cache()
 
     if args.suite == "golden":
-        from scripts.golden import run_golden  # noqa: E402
+        from scripts.golden import load_previous, prepare_environment, run_golden  # noqa: E402
         ids = {x.strip() for x in args.ids.split(",") if x.strip()} or None
-        report = run_golden(args.questions_file, provider=args.provider, ids=ids)
+        prepare_environment(args.provider, use_cache=args.use_cache)
+        previous = load_previous(args.output, args.provider) if args.resume else {}
+        if previous:
+            print(f"Resuming: {len(previous)} finished cases kept from {args.output}", flush=True)
+
+        def write(report):
+            # Written after every case, so an interrupted run loses nothing.
+            tmp = args.output + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(report, f, indent=2, default=str)
+            os.replace(tmp, args.output)
+
+        report = run_golden(args.questions_file, provider=args.provider, ids=ids, retries=args.retries,
+                            backoff_s=args.backoff, previous=previous, checkpoint=write)
+        write(report)
         print(json.dumps(report["summary"], indent=2))
-        with open(args.output, "w") as f:
-            json.dump(report, f, indent=2, default=str)
         print(f"Wrote {args.output}")
-        if args.fail_on_error and any(not r["passed"] for r in report["results"]):
+        if not report["summary"]["complete"]:
+            print("INCOMPLETE: some cases did not run; finish with --resume.")
+        if args.fail_on_error and (not report["summary"]["complete"]
+                                   or any(not r["passed"] for r in report["results"])):
             sys.exit(1)
         return
 

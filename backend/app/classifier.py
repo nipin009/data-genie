@@ -17,6 +17,7 @@ from typing import Any, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
+from .config import get_settings
 from .guardrails.errors import GuardrailError
 from .guardrails import scope
 from .guardrails.input_guard import detect_prompt_injection, looks_like_raw_sql
@@ -154,14 +155,29 @@ class IntentAndPlanPayload(BaseModel):
     plan: Optional[StructuredQueryPlan] = None
 
 
+def governed_intent_type(model) -> type:
+    """IntentAndPlanPayload whose plan also carries the governed plan (ids as JSON-schema enums)."""
+    cached = model._plan_type.get("intent")
+    if cached is None:
+        from pydantic import create_model
+        from .query_planning import _governed_type
+        cached = create_model("GovernedIntentAndPlan", __base__=IntentAndPlanPayload,
+                              plan=(Optional[_governed_type(model)], None))
+        model._plan_type["intent"] = cached
+    return cached
+
+
 def _classify_with_llm(question: str, table_names: Optional[List[str]], history: Optional[List[dict]] = None,
-                       schema_context: Optional[str] = None) -> Optional[Classification]:
+                       schema_context: Optional[str] = None, governed: Optional[dict] = None
+                       ) -> Optional[Classification]:
     """Structured JSON classification by the local model.
 
     With ``schema_context`` (merged mode) the same call also returns the
     structured query plan, saving a separate planning round trip.
     Only table names (and, in merged mode, the compact retrieved schema) are
-    supplied, never the complete schema.
+    supplied, never the complete schema. ``governed`` ({model, context,
+    previous}) makes the merged plan carry the governed plan too, so one call
+    classifies and plans.
     """
     try:
         from .llm import delimited, generate_structured, has_llm_runtime, history_block
@@ -174,13 +190,30 @@ def _classify_with_llm(question: str, table_names: Optional[List[str]], history:
         # "How many orders were placed in 2024?" as ambiguous. The static rules
         # still come first, so Ollama can reuse the prompt prefix.
         rules = CLASSIFIER_RULES + (MERGED_PLAN_RULES if merged else "")
-        user = f"{rules}\n\nAvailable table names: {names}\n"
+        schema = IntentAndPlanPayload if merged else IntentPayload
+        if merged and governed:
+            from .query_planning import GOVERNED_PROMPT
+            rules += "\n" + GOVERNED_PROMPT
+            schema = governed_intent_type(governed["model"])
+        # Fixed text first (rules, then the governed model's catalog), so the
+        # provider can reuse the prompt prefix across questions.
+        user = f"{rules}\n\n"
+        if merged and governed:
+            user += f"{governed['context']}\n\n"
+        user += f"Available table names: {names}\n"
         if merged:
             user += f"\nSchema context:\n{schema_context}\n"
+        if merged and governed and governed.get("previous"):
+            import json
+            previous = governed["previous"]
+            user += ("\nPREVIOUS QUESTION AND PLAN (the question below may refine it):\n"
+                     + delimited("previous_question", previous.get("question", "")) + "\n"
+                     + json.dumps(previous.get("plan") or {}) + "\n")
         user += f"\n{delimited('history', history_block(history))}\n{delimited('question', question)}"
-        schema = IntentAndPlanPayload if merged else IntentPayload
         data = generate_structured(user, schema, system="You return only JSON that matches the requested schema.",
-                                   purpose="intent_plan" if merged else "intent")
+                                   purpose="intent_plan" if merged else "intent",
+                                   max_tokens=max(get_settings().LLM_PLAN_MAX_TOKENS, 1024) if merged and governed
+                                   else None)
         label = data.label
         if label not in VALID_LABELS:
             return None
@@ -295,15 +328,19 @@ def _apply_scope_gate(question: str, result: Classification, vocab, history: Opt
 
 
 def classify(question: str, table_names: Optional[List[str]] = None, history: Optional[List[dict]] = None,
-             schema_context: Optional[str] = None, vocab=None) -> Classification:
+             schema_context: Optional[str] = None, vocab=None, governed: Optional[dict] = None) -> Classification:
     """Classify a question. ``vocab`` (the live schema vocabulary) enables the scope gate."""
     deterministic = _deterministic_intent_guard(question)
     if deterministic is not None:
         return deterministic
+    from .example_bank import trusted_answer
+    if trusted_answer(question) is not None:
+        # It asks exactly what a verified example asks: in scope, no model call.
+        return Classification("in_scope", "Asks what a verified example asks.", [], [], 0.95)
     if vocab is not None and scope.looks_unrelated(question) and not scope.is_grounded(question, vocab):
         # Clearly unrelated (jokes, weather, coding help): answer without the model.
         return Classification("unrelated", OUT_OF_SCOPE_REASON, [], [], 0.95, code="out_of_scope")
-    llm_result = _classify_with_llm(question, table_names, history, schema_context)
+    llm_result = _classify_with_llm(question, table_names, history, schema_context, governed)
     if llm_result is not None:
         # Safety-critical actions have already been handled by the deterministic
         # guard. The model's label is then checked against the live schema.
