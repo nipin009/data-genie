@@ -22,12 +22,15 @@ import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, FrozenSet, List, Optional, Set, Tuple
 
 import yaml
 
 from .config import get_settings
 from .logging_config import log
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .semantic_model import SemanticModel
 
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "semantic" / "default.yaml"
 
@@ -43,6 +46,9 @@ class TableSpec:
     columns: Dict[str, str] = field(default_factory=dict)
     enums: Dict[str, List[str]] = field(default_factory=dict)
     synonyms: Tuple[str, ...] = ()
+    # column -> stored value -> phrases people use for it ("widowed" -> "W",
+    # "Texas" -> "TX"). Used by live value linking; phrases are lower case.
+    value_synonyms: Dict[str, Dict[str, Tuple[str, ...]]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -100,6 +106,8 @@ class SemanticLayer:
     # ``require`` (and must not match ``forbid``), else it goes back for repair
     # with ``message``. Guidance is advice to the model; checks are verified.
     checks: Tuple["SqlCheck", ...] = ()
+    # Governed facts, dimensions and measures the SQL compiler builds from (app/semantic_model.py).
+    model: Optional["SemanticModel"] = None
     _specific: Optional[FrozenSet[str]] = field(default=None, repr=False, compare=False)
 
     # -- naming -------------------------------------------------------------
@@ -270,9 +278,21 @@ def parse(raw: dict, digest: str = "") -> SemanticLayer:
         for col in enums:
             if col not in columns:
                 raise SemanticLayerError(f"tables.{name}.enums.{col} is not a listed column")
+        value_synonyms: Dict[str, Dict[str, Tuple[str, ...]]] = {}
+        for col, mapping in (body.get("value_synonyms") or {}).items():
+            if col not in columns:
+                raise SemanticLayerError(f"tables.{name}.value_synonyms.{col} is not a listed column")
+            if not isinstance(mapping, dict):
+                raise SemanticLayerError(f"tables.{name}.value_synonyms.{col} must map stored values to phrases")
+            for stored in mapping:
+                if col in enums and str(stored) not in enums[col]:
+                    raise SemanticLayerError(
+                        f"tables.{name}.value_synonyms.{col}: {stored!r} is not one of the column's enums")
+            value_synonyms[str(col)] = {str(stored): tuple(str(p).lower() for p in _tuple(phrases))
+                                        for stored, phrases in mapping.items()}
         tables[str(name)] = TableSpec(str(name), str(body.get("description") or ""),
                                       {str(k): str(v or "") for k, v in columns.items()},
-                                      enums, _tuple(body.get("synonyms")))
+                                      enums, _tuple(body.get("synonyms")), value_synonyms)
     metrics: List[MetricSpec] = []
     seen = set()
     for item in raw.get("metrics") or []:
@@ -318,7 +338,36 @@ def parse(raw: dict, digest: str = "") -> SemanticLayer:
                   for e in (raw.get("examples") or []) if e.get("question") and e.get("sql")],
         guidance=_tuple(raw.get("guidance")),
         checks=_checks(raw.get("checks")),
+        model=_model(raw.get("semantic_model"), tables),
     )
+
+
+def _model(raw, tables: Dict[str, "TableSpec"]):
+    from .semantic_model import ModelError, parse_model
+    try:
+        return parse_model(raw, {name: list(t.columns) for name, t in tables.items()})
+    except ModelError as exc:
+        raise SemanticLayerError(str(exc)) from exc
+
+
+def examples_path(path: Optional[Path] = None) -> Path:
+    """The verified-example bank next to a layer: semantic/tpcds.yaml -> semantic/tpcds.examples.yaml.
+
+    Machine-managed (app/verified_bank.py appends approved question/SQL pairs);
+    its examples are merged into the layer's and checked the same way.
+    """
+    configured = getattr(get_settings(), "VERIFIED_EXAMPLES_PATH", "") or ""
+    if configured:
+        return Path(configured)
+    path = path or _path()
+    return path.with_name(f"{path.stem}.examples.yaml")
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def load(path: Optional[Path] = None) -> SemanticLayer:
@@ -327,20 +376,26 @@ def load(path: Optional[Path] = None) -> SemanticLayer:
         data = path.read_bytes()
     except OSError as exc:
         raise SemanticLayerError(f"cannot read semantic layer {path}: {exc}") from exc
-    layer = parse(yaml.safe_load(data) or {}, hashlib.sha256(data).hexdigest()[:12])
+    raw = yaml.safe_load(data) or {}
+    bank = examples_path(path)
+    extra = b""
+    if bank.exists():
+        extra = bank.read_bytes()
+        added = (yaml.safe_load(extra) or {}).get("examples") or []
+        if not isinstance(added, list):
+            raise SemanticLayerError(f"{bank}: examples must be a list")
+        raw["examples"] = list(raw.get("examples") or []) + added
+    layer = parse(raw, hashlib.sha256(data + extra).hexdigest()[:12])
     log.info("semantic layer %s (%s) loaded: %d tables, %d metrics", layer.version, layer.digest,
              len(layer.tables), len(layer.metrics))
     return layer
 
 
 def get_layer() -> SemanticLayer:
-    """Cached layer; reloaded when the file changes."""
+    """Cached layer; reloaded when the file or its example bank changes."""
     global _cached, _cached_key
     path = _path()
-    try:
-        key = (str(path), path.stat().st_mtime)
-    except OSError:
-        key = (str(path), 0.0)
+    key = (str(path), _mtime(path), _mtime(examples_path(path)))
     with _lock:
         if _cached is None or key != _cached_key:
             _cached, _cached_key = load(path), key

@@ -542,7 +542,7 @@ metrics:
 # validated against the SQL policy and the visible schema when the layer loads;
 # an example that fails is dropped (or fails startup with SEMANTIC_STRICT).
 examples:
-- question: Top products by revenue
+- question: Products ranked by revenue earned
   tags: [product, revenue, top, join, group]
   sql: >-
     SELECT p.product_name, SUM(oi.quantity * oi.unit_price * (1 - oi.discount_pct)) AS total_revenue
@@ -572,7 +572,7 @@ examples:
     SELECT c.campaign_name, AVG(CASE WHEN cm.converted THEN 1.0 ELSE 0 END) AS conversion_rate
     FROM dg_campaign_members cm JOIN dg_campaigns c ON c.campaign_id = cm.campaign_id
     GROUP BY c.campaign_name HAVING COUNT(*) > 0 LIMIT 500
-- question: Open support tickets by customer country
+- question: Countries with the most unresolved support tickets
   tags: [support, ticket, open, country, join]
   sql: >-
     SELECT c.country, COUNT(*) AS open_tickets FROM dg_support_tickets t

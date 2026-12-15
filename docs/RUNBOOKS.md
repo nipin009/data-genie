@@ -116,13 +116,28 @@ process is at `MAX_INFLIGHT_REQUESTS`.
 
 **Signal:** `DataGenieThumbsDown`, over 10% thumbs-down.
 
-1. Run `python -m scripts.export_feedback_cases --output benchmark/feedback_candidates.yaml`.
+1. Run `python -m scripts.export_feedback_cases`. It merges new 👎 answers
+   into `benchmark/feedback_candidates.yaml`; re-running keeps your edits.
 2. Triage weekly, with someone who knows the data:
    - confirm each case was really wrong;
-   - write reference SQL;
-   - move the case into `benchmark/golden.yaml`, following the steps in the
-     script's docstring.
-3. Fix the cause: usually a semantic-layer gap (missing synonym, metric or
+   - set `category` to a golden stratum;
+   - write reference SQL. `suggested_reference_sql` is the other reading the
+     app found, so check it rather than copying it;
+   - set `needs_review: false`.
+3. Run `python -m scripts.promote_reviewed --cases benchmark/feedback_candidates.yaml`
+   (`--dry-run` first). It checks each case and appends it to the golden file:
+   - the reference runs and returns data;
+   - the case is not a duplicate;
+   - no verified example answers it.
+
+   Rejected cases stay in the file with the reason.
+4. Correct answers can become verified examples. An admin can use "Save" in
+   the answer's Details panel. Or run `--rating up` on the export, set
+   `approve: true`, and run `promote_reviewed --examples
+   benchmark/example_candidates.yaml`. They go to
+   `semantic/tpcds.examples.yaml`, which takes effect without a restart.
+   Delete an entry there to withdraw it.
+5. Fix the cause: usually a semantic-layer gap (missing synonym, metric or
    description), sometimes the model. Then run `python -m scripts.release_gate`
    before deploying.
 
