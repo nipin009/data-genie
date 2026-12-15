@@ -120,7 +120,11 @@ def run_case(item: Dict[str, Any], provider: Optional[str] = None) -> Dict[str, 
            "classification": out.get("classification"), "error_code": out.get("error_code"),
            "sql": (out.get("sql") or "")[:400], "row_count": out.get("row_count"),
            "latency_s": round(latency, 3), "llm_calls": trace.get("llm_calls") or 0,
-           "llm_tokens": trace.get("llm_tokens") or 0, "model": out.get("model")}
+           "llm_tokens": trace.get("llm_tokens") or 0, "model": out.get("model"),
+           # Where the answer came from (verified / compiled / generated / cached) and
+           # whether the independent candidate query agreed (None: there was none).
+           "answer_source": out.get("answer_source"),
+           "candidates_agree": (out.get("consensus") or {}).get("agree")}
     if item.get("reference_sql"):
         expected = _reference(item["reference_sql"])
         row["expected_rows"] = expected.get("row_count")
@@ -185,6 +189,12 @@ def summarize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
         "p95_latency_s": latencies[min(len(latencies) - 1, int(round(0.95 * (len(latencies) - 1))))],
         "avg_llm_calls": round(sum(r["llm_calls"] for r in ran) / max(len(ran), 1), 2),
         "avg_llm_tokens": round(sum(r["llm_tokens"] for r in ran) / max(len(ran), 1), 1),
+        "answer_sources": dict(Counter(r.get("answer_source") or "none" for r in ran)),
+        # Accuracy split by whether the two candidate queries agreed: is the cross-check worth its call?
+        "candidates": {key: {"cases": len(rows), "correct": sum(row_outcome(r) == "correct" for r in rows)}
+                       for key, rows in (("agree", [r for r in ran if r.get("candidates_agree") is True]),
+                                         ("disagree", [r for r in ran if r.get("candidates_agree") is False]),
+                                         ("single", [r for r in ran if r.get("candidates_agree") is None]))},
         "errors": sum(1 for r in results if r.get("error")),
         "model": models.most_common(1)[0][0] if models else None,
     }

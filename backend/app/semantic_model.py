@@ -382,6 +382,28 @@ def _pinned_snapshot(dims: List[Dimension], filters) -> bool:
     return any(d.role == "date" and d.type == "date" and op == "equals" and len(v) == 1 for d, op, v in filters)
 
 
+def _merge_value_filters(filters):
+    """Several equals/in filters on one dimension become one IN list.
+
+    "x = a AND x = b" can never match, so a plan listing the values a question
+    names ("each type of location (condo, apartment, single family)") as
+    separate filters means any of them.
+    """
+    merged: list = []
+    lists: Dict[str, list] = {}
+    for d, op, vals in filters:
+        if op in ("equals", "in"):
+            if d.name in lists:
+                lists[d.name].extend(v for v in vals if v not in lists[d.name])
+                continue
+            vals = list(vals)
+            lists[d.name] = vals
+            merged.append([d, op, vals])
+        else:
+            merged.append([d, op, vals])
+    return [(d, "in" if op in ("equals", "in") and len(v) > 1 else op, v) for d, op, v in merged]
+
+
 def compile_plan(model: SemanticModel, plan: ModelPlan, physical: Callable[[str], str] = lambda t: t,
                  required: Sequence[Tuple[str, str, str]] = ()) -> Compiled:
     """SQL for a governed plan, or NotCompilable.
@@ -418,6 +440,7 @@ def compile_plan(model: SemanticModel, plan: ModelPlan, physical: Callable[[str]
         if not usable:
             raise NotCompilable(f"{table}.{col} = {value!r} cannot be applied to {', '.join(measures)}")
         filters.append((usable[0], "equals", [str(value)]))
+    filters = _merge_value_filters(filters)
 
     for m in measures:
         for d in dims + [d for d, _, _ in filters]:

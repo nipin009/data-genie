@@ -296,6 +296,8 @@ def test_generate_uses_compiled_sql_without_calling_the_model(monkeypatch):
     def no_model(*a, **k):
         raise AssertionError("compiled SQL needs no generation call")
     monkeypatch.setattr(graph, "generate_sql_with_llm", no_model)
+    # No cross-check candidate either (with a model configured, SQL_CANDIDATES=2 asks for one).
+    monkeypatch.setattr(graph, "has_llm_runtime", lambda: False)
     assert graph.node_generate({"question": "q", "compiled_sql": "SELECT 1"})["sql"] == "SELECT 1"
 
 
@@ -369,3 +371,27 @@ def test_planner_asks_for_the_governed_plan_with_room_for_it(monkeypatch, tpcds)
     assert "PREVIOUS QUESTION AND PLAN" in seen["prompt"] and "MEASURES ..." in seen["prompt"]
     plain = query_planning.plan_question("Revenue by year", "schema")
     assert plain is not None and getattr(plain, "model", None) is None  # no governed plan without a model
+
+
+def test_values_listed_as_separate_filters_mean_any_of_them(tpcds):
+    """GJ02: "each type of location (condo, apartment, single family)" came back as three
+    equals filters ANDed together, which matched nothing."""
+    p = plan(["customer_count"], ["customer_location_type"],
+             [("customer_location_type", "equals", [v]) for v in ("apartment", "single family", "condo")])
+    sql = compile_plan(tpcds, p).sql
+    assert "ca_location_type IN ('apartment', 'single family', 'condo')" in sql
+    assert sql.count("ca_location_type =") == 0
+    # Other operators on the same dimension are kept as they are.
+    p = plan(["customer_count"], [], [("customer_location_type", "equals", ["condo"]),
+                                     ("customer_location_type", "not_equals", ["apartment"])])
+    sql = compile_plan(tpcds, p).sql
+    assert "= 'condo'" in sql and "NOT IN ('apartment')" in sql
+
+
+def test_shipping_address_is_its_own_role(tpcds):
+    """GR07: "by shipping address" grouped by the billing address, the only address the model had."""
+    for measure, column in (("web_sales_revenue", "ws.ws_ship_addr_sk"), ("catalog_sales_revenue", "cs.cs_ship_addr_sk")):
+        sql = compile_plan(tpcds, plan([measure], ["shipping_county"], top_n=5)).sql
+        assert column in sql and "_bill_addr_sk" not in sql
+    with pytest.raises(NotCompilable):  # store sales have no shipping address
+        compile_plan(tpcds, plan(["store_sales_revenue"], ["shipping_state"]))
