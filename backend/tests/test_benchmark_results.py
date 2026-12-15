@@ -266,3 +266,19 @@ def test_golden_questions_are_not_semantic_layer_examples(monkeypatch):
             for example in examples:
                 assert sim(case["question"], example.question) < 0.75, (golden, case["id"], example.question)
             assert trusted_answer(case["question"]) is None, (golden, case["id"])
+
+
+def test_golden_rows_record_answer_source_and_candidate_agreement(monkeypatch):
+    from scripts import golden
+    monkeypatch.setattr("app.graph.run_question", lambda q, history=None, provider=None: {
+        "classification": "in_scope", "sql": "SELECT 1", "row_count": 1, "answer_source": "compiled",
+        "consensus": {"agree": False}, "trace": {"llm_calls": 3}})
+    row = golden.run_case({"id": "X", "category": "simple", "question": "q"})
+    assert row["answer_source"] == "compiled" and row["candidates_agree"] is False
+    rows = _summary_rows()
+    rows[0].update(answer_source="compiled", candidates_agree=True)
+    rows[1].update(answer_source="generated", candidates_agree=False)
+    s = golden.summarize(rows)
+    assert s["answer_sources"] == {"compiled": 1, "generated": 1}
+    assert s["candidates"]["agree"] == {"cases": 1, "correct": 1}
+    assert s["candidates"]["disagree"] == {"cases": 1, "correct": 0}

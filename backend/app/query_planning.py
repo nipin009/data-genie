@@ -43,7 +43,8 @@ below, using only their ids:
 - Revenue, sales, profit or units with no channel named: the all-channel
   measure (revenue, net_profit, units). A named channel: that channel's measure.
 - "by X", "per X", "for each X": group_by X. A named value: a filter on its
-  dimension, written as the stored value (widowed -> W, Texas -> TX).
+  dimension, written as the stored value (widowed -> W, Texas -> TX). Several
+  values of one dimension: one filter with operator in and all the values.
 - Top or bottom N, or "which X had the most": group_by X with top_n N (1 for a
   single best or worst), order desc for most/top/highest, asc for least/bottom.
 - Years are literal: resolve "last year" and similar from today's date.
@@ -52,7 +53,8 @@ below, using only their ids:
   updated plan.
 - compilable=false when the question needs anything the listed measures and
   dimensions cannot express: comparing periods or values, a share, percentage
-  or growth, a measure or dimension that is not listed, a time of day, or a
+  or growth, a measure, dimension or address role (billing vs shipping) that
+  is not listed, a time of day, or a
   list of individual rows. Never approximate.
 """
 

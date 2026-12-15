@@ -1164,6 +1164,7 @@ semantic_model:
         demographics: {column: cs_bill_cdemo_sk, table: customer_demographics, key: cd_demo_sk}
         household: {column: cs_bill_hdemo_sk, table: household_demographics, key: hd_demo_sk}
         purchase_address: {column: cs_bill_addr_sk, table: customer_address, key: ca_address_sk}
+        ship_address: {column: cs_ship_addr_sk, table: customer_address, key: ca_address_sk}
         call_center: {column: cs_call_center_sk, table: call_center, key: cc_call_center_sk}
         ship_mode: {column: cs_ship_mode_sk, table: ship_mode, key: sm_ship_mode_sk}
         warehouse: {column: cs_warehouse_sk, table: warehouse, key: w_warehouse_sk}
@@ -1178,6 +1179,7 @@ semantic_model:
         demographics: {column: ws_bill_cdemo_sk, table: customer_demographics, key: cd_demo_sk}
         household: {column: ws_bill_hdemo_sk, table: household_demographics, key: hd_demo_sk}
         purchase_address: {column: ws_bill_addr_sk, table: customer_address, key: ca_address_sk}
+        ship_address: {column: ws_ship_addr_sk, table: customer_address, key: ca_address_sk}
         web_site: {column: ws_web_site_sk, table: web_site, key: web_site_sk}
         ship_mode: {column: ws_ship_mode_sk, table: ship_mode, key: sm_ship_mode_sk}
         warehouse: {column: ws_warehouse_sk, table: warehouse, key: w_warehouse_sk}
@@ -1285,6 +1287,8 @@ semantic_model:
       description: type of home where the customer lives (apartment, condo, single family)
     billing_state: {role: purchase_address, column: ca_state, description: 'US state code of the address on the sale (billing address for catalog and web)'}
     billing_county: {role: purchase_address, column: ca_county, description: county of the address on the sale}
+    shipping_state: {role: ship_address, column: ca_state, description: 'US state code of the shipping address (catalog and web sales only); use for "by shipping address"'}
+    shipping_county: {role: ship_address, column: ca_county, description: 'county of the shipping address (catalog and web sales only); use for "by shipping address"'}
     gender: {role: demographics, column: cd_gender, description: 'F or M, at purchase'}
     marital_status: {role: demographics, column: cd_marital_status, description: 'M married, S single, D divorced, W widowed, U unknown'}
     education: {role: demographics, column: cd_education_status, description: highest education}
