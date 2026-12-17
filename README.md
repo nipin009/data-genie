@@ -307,9 +307,12 @@ A `not_run` case is left out of accuracy. A run with any `not_run` case is
 reported as incomplete and cannot pass the release gate.
 
 On a quota or service error the runner waits (35 s, then 70 s, then 105 s),
-resets the circuit breakers and retries. After 3 cases in a row fail to run
-(usually the daily quota), it stops. The results file is written after every
-case; finish a stopped run later with `--resume`. Caches are off during a run
+resets the circuit breakers and retries. A used-up daily quota
+(`llm_quota_exhausted`) stops the run at once, as do 3 cases in a row that fail
+to run. The results file is written after every case; finish a stopped run
+later with `--resume`. Each row records `answer_source` (verified, compiled,
+generated or cached) and `candidates_agree`, and the summary gives accuracy
+for agreeing and disagreeing candidates. Caches are off during a run
 (`--use-cache` turns them on). To check whether a change really helped, use
 `python -m scripts.compare_runs before.json after.json`: it lists the cases
 that flipped and gives a paired McNemar p-value.
