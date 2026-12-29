@@ -1,7 +1,7 @@
 "use client";
 import { useState } from "react";
 import { Check, ChevronDown, X } from "lucide-react";
-import type { Step } from "../../lib/types";
+import type { Investigation, Step } from "../../lib/types";
 import { ms } from "../../lib/format";
 
 // The workflow's main path, in order. Repair and cache steps are shown only when they happen.
@@ -14,18 +14,21 @@ const PATH = [
 ];
 const STAGE_TO_NODE: Record<string, string> = {
   checking_cache: "cache_lookup", classifying: "classify", planning: "retrieve", generating: "generate",
-  validating: "validate", repairing: "repair", executing: "execute",
+  investigating: "investigate", validating: "validate", repairing: "repair", executing: "execute",
 };
 
 /** The query's journey as a horizontal chain: Understand → Plan → Write SQL → Validate → Run. */
-export default function Pipeline({ steps, live, stage, summary }: {
-  steps: Step[]; live: boolean; stage?: string | null; summary: string;
+export default function Pipeline({ steps, live, stage, summary, thoughts, investigation }: {
+  steps: Step[]; live: boolean; stage?: string | null; summary: string; thoughts?: string[]; investigation?: Investigation[];
 }) {
   const [open, setOpen] = useState(false);
   const done = new Map(steps.map((s) => [s.node, s]));
   // A cache hit skips straight from the cache to running the stored, re-validated query.
   const cacheHit = done.has("cache_lookup") && !done.has("classify") && (done.has("execute") || stage === "executing");
-  const chain = cacheHit ? [{ node: "cache_lookup", label: "Cache hit" }, { node: "execute", label: "Run query" }] : PATH;
+  // With the answering loop, looking things up and trying queries take the place of writing one query.
+  const investigates = done.has("investigate") || (thoughts?.length ?? 0) > 0;
+  const chain = cacheHit ? [{ node: "cache_lookup", label: "Cache hit" }, { node: "execute", label: "Run query" }]
+    : investigates ? PATH.map((p) => (p.node === "generate" ? { node: "investigate", label: "Look, try, check" } : p)) : PATH;
   const extra = steps.filter((s) => s.node !== "cache_lookup" && !chain.some((p) => p.node === s.node));
   // The step in progress is the first one on the path that has not finished yet.
   const current = live ? chain.find((p) => !done.has(p.node))?.node ?? STAGE_TO_NODE[stage ?? ""] : null;
@@ -68,6 +71,32 @@ export default function Pipeline({ steps, live, stage, summary }: {
               <span className="flex items-center gap-1 rounded-full border border-warn/30 px-2 py-0.5 text-warn">
                 {s.label}{s.ms != null && <span className="text-fg-subtle">{ms(s.ms)}</span>}
               </span>
+            </li>
+          ))}
+        </ol>
+      )}
+      {live && (thoughts?.length ?? 0) > 0 && (
+        <ul className="mt-2 space-y-0.5 text-fg-muted" aria-live="polite">
+          {thoughts!.map((t, i) => (
+            <li key={i} className={i === thoughts!.length - 1 ? "text-shimmer" : ""}>· {t}</li>
+          ))}
+        </ul>
+      )}
+      {!live && open && (investigation?.length ?? 0) > 0 && (
+        <ol className="mt-2 space-y-1 border-l border-line pl-3 text-fg-muted">
+          {investigation!.map((s, i) => (
+            <li key={i}>
+              {s.note}
+              <span className="text-fg-subtle">
+                {s.kind === "look_up" ? ` (looked up ${(s.words ?? []).join(", ")})`
+                  : s.ok ? ` (query, ${s.rows} row${s.rows === 1 ? "" : "s"})` : " (query rejected, tried again)"}
+              </span>
+              {s.sql && (
+                <details>
+                  <summary className="cursor-pointer select-none text-fg-subtle hover:text-fg">SQL</summary>
+                  <pre className="mt-1 overflow-x-auto whitespace-pre-wrap break-words text-[11px] text-fg-subtle">{s.sql}</pre>
+                </details>
+              )}
             </li>
           ))}
         </ol>

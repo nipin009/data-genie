@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import Link from "next/link";
 import {
   Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
@@ -9,13 +9,14 @@ import type { AnalyticsPayload, DashboardLog, DashboardMetrics, FreshnessEntry, 
 import { getAnalytics, getFreshness, getKillSwitch, getLogs, getMetrics, setKillSwitch } from "../../lib/api";
 import { compact, ms, pct, when } from "../../lib/format";
 import { SERIES_COLORS } from "../../lib/chart";
+import { curveSketch } from "../../lib/sketch";
+import { hatchDefs, SketchBar, tooltipStyle } from "../../components/sketch/Marks";
 import PageFrame, { Panel, Stat } from "../../components/shell/PageFrame";
 import { Badge, Button, Spinner } from "../../components/ui/Button";
 
-const tip = {
-  contentStyle: { background: "rgb(var(--surface-1))", border: "1px solid rgb(var(--line-strong))", borderRadius: 10, fontSize: 12 },
-  labelStyle: { color: "rgb(var(--fg))", fontWeight: 600 },
-};
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const freehand = curveSketch as any;
+const FAILED = "rgb(var(--bad))";
 const STEP_NAMES: Record<string, string> = {
   cache_lookup: "Cache", classify: "Understand", retrieve: "Plan", generate: "Write SQL", validate: "Validate",
   repair: "Repair", execute: "Run query",
@@ -28,16 +29,19 @@ function shortBucket(b: string) {
 function Bars({ data, keyName, valueName, color = SERIES_COLORS[0], height = 220 }: {
   data: Array<Record<string, unknown>>; keyName: string; valueName: string; color?: string; height?: number;
 }) {
+  const hatch = `bars${useId().replace(/:/g, "")}`;
   if (!data.length) return <p className="py-8 text-center text-[12.5px] text-fg-subtle">No data yet.</p>;
   return (
     <div style={{ height }}>
       <ResponsiveContainer>
         <BarChart data={data} layout="vertical" margin={{ left: 8, right: 16 }}>
+          {hatchDefs(hatch, [color])}
           <CartesianGrid horizontal={false} strokeDasharray="3 4" />
           <XAxis type="number" tickLine={false} axisLine={false} tickFormatter={compact} />
           <YAxis type="category" dataKey={keyName} tickLine={false} axisLine={false} width={120} />
-          <Tooltip {...tip} cursor={{ fill: "rgb(var(--fg) / 0.04)" }} />
-          <Bar dataKey={valueName} fill={color} radius={[0, 4, 4, 0]} maxBarSize={18} />
+          <Tooltip {...tooltipStyle} cursor={{ fill: "rgb(var(--fg) / 0.04)" }} />
+          <Bar dataKey={valueName} fill={color} maxBarSize={18}
+            shape={(p: object) => <SketchBar {...p} color={color} hatch={`${hatch}-0`} />} />
         </BarChart>
       </ResponsiveContainer>
     </div>
@@ -127,13 +131,16 @@ export default function AnalyticsPage() {
             <div className="h-60">
               <ResponsiveContainer>
                 <BarChart data={series} margin={{ left: 0, right: 8 }}>
+                  {hatchDefs("volume", [SERIES_COLORS[0], FAILED])}
                   <CartesianGrid vertical={false} strokeDasharray="3 4" />
                   <XAxis dataKey="label" tickLine={false} axisLine={false} />
                   <YAxis tickLine={false} axisLine={false} width={36} allowDecimals={false} />
-                  <Tooltip {...tip} cursor={{ fill: "rgb(var(--fg) / 0.04)" }} />
+                  <Tooltip {...tooltipStyle} cursor={{ fill: "rgb(var(--fg) / 0.04)" }} />
                   <Legend iconType="circle" iconSize={8} />
-                  <Bar dataKey="ok" name="answered" stackId="a" fill={SERIES_COLORS[0]} />
-                  <Bar dataKey="failures" name="failed" stackId="a" fill="#f87171" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="ok" name="answered" stackId="a" fill={SERIES_COLORS[0]}
+                    shape={(p: object) => <SketchBar {...p} color={SERIES_COLORS[0]} hatch="volume-0" />} />
+                  <Bar dataKey="failures" name="failed" stackId="a" fill={FAILED}
+                    shape={(p: object) => <SketchBar {...p} color={FAILED} hatch="volume-1" />} />
                 </BarChart>
               </ResponsiveContainer>
             </div>
@@ -147,10 +154,10 @@ export default function AnalyticsPage() {
                   <CartesianGrid vertical={false} strokeDasharray="3 4" />
                   <XAxis dataKey="label" tickLine={false} axisLine={false} />
                   <YAxis tickLine={false} axisLine={false} width={48} tickFormatter={(v) => ms(v)} />
-                  <Tooltip {...tip} formatter={(v: unknown) => ms(v as number)} />
+                  <Tooltip {...tooltipStyle} formatter={(v: unknown) => ms(v as number)} />
                   <Legend iconType="circle" iconSize={8} />
-                  <Line dataKey="p50_latency_ms" name="p50" stroke={SERIES_COLORS[0]} strokeWidth={2} dot={false} connectNulls />
-                  <Line dataKey="p95_latency_ms" name="p95" stroke={SERIES_COLORS[1]} strokeWidth={2} dot={false} connectNulls />
+                  <Line type={freehand} dataKey="p50_latency_ms" name="p50" stroke={SERIES_COLORS[0]} strokeWidth={2} dot={false} connectNulls />
+                  <Line type={freehand} dataKey="p95_latency_ms" name="p95" stroke={SERIES_COLORS[1]} strokeWidth={2} dot={false} connectNulls />
                 </LineChart>
               </ResponsiveContainer>
             </div>

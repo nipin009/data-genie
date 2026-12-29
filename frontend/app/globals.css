@@ -2,38 +2,50 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Data Genie palette: an "ink" query console. Teal is the query accent; SQL tokens
-   get their own colors so generated SQL reads like an editor. Values are RGB triplets. */
+/* Data Genie palette: a data notebook. Light is graph paper with ballpoint blue and a yellow
+   marker; dark is a green chalkboard. Values are RGB triplets.
+   --series-* is a colorblind-checked order: keep it, or re-validate it on both surfaces. */
 :root {
-  --ink: 246 248 250; --surface-1: 255 255 255; --surface-2: 241 244 247; --surface-3: 231 236 241;
-  --line: 221 227 234; --line-strong: 199 208 218;
-  --fg: 17 24 33; --fg-muted: 76 88 104; --fg-subtle: 120 132 148;
-  --accent: 13 148 136; --accent-fg: 15 118 110; --accent-ink: 255 255 255;
-  --ok: 22 163 74; --warn: 202 138 4; --bad: 220 38 38;
-  --sql-kw: 124 58 237; --sql-fn: 8 145 178; --sql-str: 194 65 12; --sql-num: 180 83 9; --sql-cmt: 120 132 148; --sql-id: 17 24 33;
-  --grid: 17 24 33;
+  --ink: 250 250 245; --surface-1: 254 254 250; --surface-2: 240 241 238; --surface-3: 227 231 236;
+  --line: 176 179 190; --line-strong: 84 87 102;
+  --fg: 38 41 56; --fg-muted: 78 82 99; --fg-subtle: 104 108 125;
+  --accent: 43 84 204; --accent-fg: 36 72 184; --accent-ink: 255 255 255;
+  --ok: 14 122 62; --warn: 161 92 0; --bad: 200 45 45;
+  --sql-kw: 112 58 200; --sql-fn: 7 116 140; --sql-str: 180 62 14; --sql-num: 150 84 6; --sql-cmt: 104 108 125; --sql-id: 38 41 56;
+  --marker: 255 216 77; --genie: 164 198 250; --shade: 38 41 56;
+  --note-1: 255 239 158; --note-2: 255 214 222; --note-3: 205 230 255; --note-4: 212 241 208;
+  --series-1: 37 125 224; --series-2: 244 114 48; --series-3: 0 184 148; --series-4: 242 166 0;
+  --series-5: 238 127 172; --series-6: 0 138 23; --series-7: 106 76 226; --series-8: 236 70 71;
+  --grid: 70 120 210; --grid-alpha: 0.10;
   color-scheme: light;
 }
 .dark {
-  --ink: 9 12 16; --surface-1: 15 19 25; --surface-2: 21 27 35; --surface-3: 30 38 49;
-  --line: 35 43 54; --line-strong: 52 63 78;
-  --fg: 230 236 242; --fg-muted: 150 162 178; --fg-subtle: 104 117 134;
-  --accent: 45 212 191; --accent-fg: 94 234 212; --accent-ink: 4 47 46;
-  --ok: 74 222 128; --warn: 250 204 21; --bad: 248 113 113;
-  --sql-kw: 196 181 253; --sql-fn: 103 232 249; --sql-str: 253 186 116; --sql-num: 252 211 77; --sql-cmt: 104 117 134; --sql-id: 226 232 240;
-  --grid: 230 236 242;
+  --ink: 31 43 39; --surface-1: 38 53 47; --surface-2: 47 64 57; --surface-3: 60 80 72;
+  --line: 88 110 101; --line-strong: 160 180 170;
+  --fg: 240 243 236; --fg-muted: 196 208 200; --fg-subtle: 158 176 167;
+  --accent: 255 217 102; --accent-fg: 255 224 130; --accent-ink: 38 41 40;
+  --ok: 134 222 150; --warn: 255 190 110; --bad: 255 150 142;
+  --sql-kw: 206 188 255; --sql-fn: 140 226 240; --sql-str: 255 190 140; --sql-num: 255 217 102; --sql-cmt: 158 176 167; --sql-id: 240 243 236;
+  --marker: 214 168 40; --genie: 74 112 158; --shade: 0 0 0;
+  --note-1: 92 86 44; --note-2: 98 62 72; --note-3: 50 80 104; --note-4: 52 92 62;
+  --series-1: 51 140 237; --series-2: 231 102 36; --series-3: 0 168 136; --series-4: 210 142 5;
+  --series-5: 226 77 139; --series-6: 10 172 35; --series-7: 152 135 239; --series-8: 235 98 99;
+  --grid: 240 243 236; --grid-alpha: 0.035;
   color-scheme: dark;
 }
 
 html, body { height: 100%; }
-body { @apply bg-ink text-fg font-sans antialiased; font-feature-settings: "cv11", "ss01"; }
+body { @apply bg-ink text-fg font-sans antialiased; }
 
-/* Faint graph-paper behind the conversation: the "query console" texture. */
+/* Looser, bouncier lettering for headings; body text keeps the calm cut of the same font. */
+.font-hand { font-variation-settings: "BNCE" 14, "INFM" 100; }
+
+/* Graph paper behind the page. */
 .bg-grid {
   background-image:
-    linear-gradient(rgb(var(--grid) / 0.035) 1px, transparent 1px),
-    linear-gradient(90deg, rgb(var(--grid) / 0.035) 1px, transparent 1px);
-  background-size: 28px 28px;
+    linear-gradient(rgb(var(--grid) / var(--grid-alpha)) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(var(--grid) / var(--grid-alpha)) 1px, transparent 1px);
+  background-size: 24px 24px;
 }
 .text-shimmer {
   background: linear-gradient(90deg, rgb(var(--fg-muted)) 0%, rgb(var(--accent-fg)) 50%, rgb(var(--fg-muted)) 100%);
@@ -47,6 +59,22 @@ body { @apply bg-ink text-fg font-sans antialiased; font-feature-settings: "cv11
 ::-webkit-scrollbar-thumb { background: rgb(var(--line-strong)); border-radius: 9px; border: 2px solid transparent; background-clip: padding-box; }
 ::-webkit-scrollbar-track { background: transparent; }
 
+.genie-blink { animation: genie-blink 5s infinite; transform-box: fill-box; transform-origin: center; }
+@keyframes genie-blink { 0%, 95%, 100% { transform: scaleY(1); } 97.5% { transform: scaleY(0.1); } }
+
+/* Sticky notes: a strip of tape, a slight tilt, and they straighten when picked up. */
+.sticky-note { position: relative; rotate: var(--tilt, -1deg); transition: rotate 160ms, translate 160ms, box-shadow 160ms; }
+.sticky-note::before {
+  content: ""; position: absolute; top: -9px; left: 50%; width: 58px; height: 17px; translate: -50% 0; rotate: -2deg;
+  background: rgb(var(--line) / 0.38); border-inline: 1.5px dashed rgb(var(--line) / 0.6);
+}
+.sticky-note:hover, .sticky-note:focus-visible { rotate: 0deg; translate: 0 -4px; }
+.sticky-note:active { translate: 0 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-delay: 0ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+}
+
 /* Markdown answers */
 .prose-answer p { @apply my-2 leading-7; }
 .prose-answer ul { @apply my-2 list-disc pl-5; }
@@ -59,6 +87,6 @@ body { @apply bg-ink text-fg font-sans antialiased; font-feature-settings: "cv11
 .prose-answer td { @apply border-b border-line/60 py-1 pr-3; }
 
 /* Recharts: inherit theme colors */
-.recharts-cartesian-grid line { stroke: rgb(var(--line)); }
-.recharts-text { fill: rgb(var(--fg-subtle)); font-size: 11px; }
+.recharts-cartesian-grid line { stroke: rgb(var(--line) / 0.55); }
+.recharts-text { fill: rgb(var(--fg-subtle)); font-size: 12px; }
 .recharts-legend-item-text { color: rgb(var(--fg-muted)) !important; font-size: 12px; }

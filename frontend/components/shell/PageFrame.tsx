@@ -12,7 +12,7 @@ export default function PageFrame({ title, subtitle, actions, children }: {
         <div className="mx-auto w-full max-w-6xl px-5 py-6">
           <header className="mb-6 flex flex-wrap items-end gap-3">
             <div className="min-w-0 flex-1">
-              <h1 className="text-[22px] font-semibold tracking-tight text-fg">{title}</h1>
+              <h1 className="font-hand text-[30px] font-bold leading-tight text-fg">{title}</h1>
               {subtitle && <p className="mt-0.5 text-[13.5px] text-fg-muted">{subtitle}</p>}
             </div>
             {actions}
@@ -31,7 +31,7 @@ export function Panel({ title, hint, children, className = "", actions }: {
     <section className={`rounded-xl border border-line bg-surface-1 p-4 ${className}`}>
       <div className="mb-3 flex items-start gap-2">
         <div className="min-w-0 flex-1">
-          <h2 className="text-[13.5px] font-semibold text-fg">{title}</h2>
+          <h2 className="font-hand text-[17px] font-semibold text-fg">{title}</h2>
           {hint && <p className="text-[12px] text-fg-subtle">{hint}</p>}
         </div>
         {actions}

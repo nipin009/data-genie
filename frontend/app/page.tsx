@@ -1,8 +1,8 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PanelLeftOpen, Plus } from "lucide-react";
-import type { ChatMessage, ChatResponsePayload, DomainPayload, HistoryMessagePayload, ModelOption, ModelProvider } from "../lib/types";
-import { explainSql, getDomain, getHistory, getModels, postFeedback, streamChat } from "../lib/api";
+import type { ChatMessage, ChatResponsePayload, DomainPayload, HistoryMessagePayload, ModelOption, ModelProvider, TableChange } from "../lib/types";
+import { decideTableChange, explainSql, getDomain, getHistory, getModels, postFeedback, streamChat } from "../lib/api";
 import Sidebar from "../components/shell/Sidebar";
 import AnswerCard from "../components/chat/AnswerCard";
 import Composer, { type ComposerHandle } from "../components/chat/Composer";
@@ -42,6 +42,8 @@ function fromPayload(r: Partial<ChatResponsePayload> & { repair_count?: number; 
     checks: r.checks ?? [],
     assumptions: r.assumptions ?? [],
     confidence: r.confidence ?? null,
+    tableChange: r.table_change ?? null,
+    investigation: r.investigation ?? [],
     ...(r.steps?.length ? { steps: r.steps } : {}),
   };
 }
@@ -146,6 +148,12 @@ export default function ChatPage() {
     setTimeout(() => composer.current?.focus(), 0);
   }
 
+  /** Put a suggestion in the question box for the user to edit or send. */
+  function draft(text: string) {
+    setInput(text);
+    composer.current?.focus();
+  }
+
   function chooseModel(id: ModelProvider) {
     setModel(id);
     localStorage.setItem(MODEL_KEY, id);
@@ -178,6 +186,7 @@ export default function ChatPage() {
     abortRef.current = streamChat(question, convId, modelOverride ?? model, {
       onStatus: (stage) => patch(assistantId, { stage }),
       onStep: (step) => patch(assistantId, (m) => ({ steps: [...(m.steps ?? []).filter((s) => s.node !== step.node), step], waitSeconds: null })),
+      onThought: (text) => patch(assistantId, (m) => ({ thoughts: [...(m.thoughts ?? []), text], waitSeconds: null })),
       onWait: (w) => patch(assistantId, { waitSeconds: w.seconds }),
       onPlan: (p) => patch(assistantId, { interpretation: p.interpretation || undefined, selectedTables: p.tables }),
       onSql: (s) => patch(assistantId, { sql: s.sql, selectedTables: s.tables, sqlRepaired: s.repaired, cached: s.cached }),
@@ -189,6 +198,8 @@ export default function ChatPage() {
           feedbackMessageId: payload.assistant_message_id, elapsedMs: performance.now() - started,
           steps: payload.steps?.length ? payload.steps : m.steps,
         }));
+        const decided = payload.table_change?.resolves;
+        if (decided) markChange(decided.message_id, decided);
         abortRef.current = null;
         liveIdRef.current = null;
         setBusy(false);
@@ -203,6 +214,20 @@ export default function ChatPage() {
     });
   }
 
+  function markChange(messageId: string, outcome: Pick<TableChange, "status" | "result">) {
+    setMessages((all) => all.map((m) => (m.feedbackMessageId === messageId && m.tableChange
+      ? { ...m, tableChange: { ...m.tableChange, status: outcome.status, result: outcome.result } } : m)));
+  }
+
+  async function decideChange(messageId: string, decision: "approve" | "reject") {
+    setError(null);
+    try {
+      markChange(messageId, await decideTableChange(messageId, decision));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
   async function feedback(messageId: string, rating: "up" | "down", comment?: string) {
     try {
       await postFeedback(messageId, rating, comment);
@@ -214,8 +239,10 @@ export default function ChatPage() {
 
   const last = [...messages].reverse().find((m) => m.role === "assistant");
   const awaitingClarification = last?.classification === "ambiguous" && last.status === "done";
-  const placeholder = awaitingClarification ? "Answer the questions above…"
-    : messages.length ? "Ask a follow-up, e.g. “only for 2002” or “by quarter”…" : "Ask a question about your data…";
+  const change = last?.status === "done" ? last.tableChange?.status : undefined;
+  const placeholder = change === "pending" ? "Reply yes or no, or say what to adjust…"
+    : change === "need_info" ? "Tell me the missing details…" : awaitingClarification ? "Answer the questions above…"
+    : messages.length ? "Ask a follow-up, e.g. “only for Brooklyn” or “by quarter”…" : "Ask a question about your data…";
 
   return (
     <div className="flex h-screen overflow-hidden">
@@ -233,22 +260,22 @@ export default function ChatPage() {
           <p className="min-w-0 truncate text-[13px] text-fg-muted">
             {messages.find((m) => m.role === "user")?.content ?? "New question"}
           </p>
-          {domain?.as_of && <span className="ml-auto hidden font-mono text-[11px] text-fg-subtle sm:block" title="Relative dates are measured from this day">data as of {domain.as_of}</span>}
+          {domain?.as_of && <span className="ml-auto hidden text-[12.5px] text-fg-subtle sm:block" title="Relative dates are measured from this day">data as of {domain.as_of}</span>}
         </header>
 
         <div ref={scroller} className="flex min-h-0 flex-1 flex-col overflow-y-auto">
           {messages.length === 0 ? (
-            <EmptyState domain={domain} onAsk={(q) => send(q)} />
+            <EmptyState domain={domain} onAsk={(q) => send(q)} onDraft={draft} />
           ) : (
             <div className="mx-auto w-full max-w-[860px] space-y-7 px-4 py-6">
               {messages.map((m, i) => m.role === "user" ? (
                 <div key={m.id} data-mid={m.id} className="flex scroll-mt-4 justify-end animate-rise">
-                  <p className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-md border border-line bg-surface-2 px-4 py-2 text-[14.5px] text-fg">{m.content}</p>
+                  <p className="max-w-[80%] whitespace-pre-wrap rounded-2xl border border-line-strong bg-note-3 px-5 py-2.5 text-[15px] shadow-sketch text-fg">{m.content}</p>
                 </div>
               ) : (
                 <div key={m.id} style={i === messages.length - 1 ? { minHeight: "calc(100vh - 290px)" } : undefined}>
-                  <AnswerCard msg={m} models={models} onFeedback={feedback}
-                    onFollowUp={(q) => send(q)} onRetry={(q, id) => send(q, id)} onInspect={setInspect}
+                  <AnswerCard msg={m} models={models} onFeedback={feedback} onDecide={decideChange}
+                    onFollowUp={(q) => send(q)} onRetry={(q, id) => send(q, id)} onInspect={setInspect} onDraft={draft}
                     onExplain={async (sql, q) => (await explainSql(sql, q, model)).explanation} />
                 </div>
               ))}
@@ -261,7 +288,7 @@ export default function ChatPage() {
             {error && <p className="mb-2 rounded-lg border border-bad/30 bg-bad/5 px-3 py-2 text-[13px] text-bad">{error}</p>}
             <Composer ref={composer} value={input} onChange={setInput} onSend={() => send()} onStop={stop} busy={busy}
               models={models} model={model} onModel={chooseModel} placeholder={placeholder} />
-            <p className="mt-1.5 text-center text-[11px] text-fg-subtle">Read-only: every query is checked before it runs. Answers come only from the returned rows.</p>
+            <p className="mt-1.5 text-center text-[12px] text-fg-subtle">Questions are read-only. Your own tables change only after you approve.</p>
           </div>
         </div>
       </main>

@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import "@fontsource-variable/inter";
+import "@fontsource-variable/shantell-sans/full.css";
 import "@fontsource-variable/jetbrains-mono";
 import "./globals.css";
 
@@ -8,8 +8,8 @@ export const metadata: Metadata = {
   description: "Ask questions about your data in plain English: see the SQL, the chart and the answer.",
 };
 
-// Applies the saved theme before first paint so there is no flash of the wrong theme.
-const themeScript = `try{var t=localStorage.getItem("dg.theme");if(t!=="light")document.documentElement.classList.add("dark")}catch(e){document.documentElement.classList.add("dark")}`;
+// Paper is the default; the saved chalkboard theme is applied before first paint so there is no flash.
+const themeScript = `try{var t=localStorage.getItem("dg.theme");if(t==="dark")document.documentElement.classList.add("dark")}catch(e){}`;
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (

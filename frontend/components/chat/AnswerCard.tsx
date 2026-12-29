@@ -8,17 +8,21 @@ import SqlBlock from "./SqlBlock";
 import ResultView from "./ResultView";
 import Markdown from "./Markdown";
 import TrustPanel from "./TrustPanel";
+import TableChangeCard from "./TableChangeCard";
 import { Badge, Button } from "../ui/Button";
+import { GenieFace, type Mood } from "../sketch/Genie";
 
 const REFUSALS = new Set(["unsupported", "unrelated"]);
 
-export default function AnswerCard({ msg, models, onFeedback, onFollowUp, onRetry, onInspect, onExplain }: {
+export default function AnswerCard({ msg, models, onFeedback, onFollowUp, onRetry, onInspect, onExplain, onDraft, onDecide }: {
   msg: ChatMessage;
   models: ModelOption[];
   onFeedback: (messageId: string, rating: "up" | "down", comment?: string) => void;
   onFollowUp: (question: string) => void;
   onRetry: (question: string, model: ModelOption["id"]) => void;
   onInspect: (msg: ChatMessage) => void;
+  onDraft: (text: string) => void;
+  onDecide: (messageId: string, decision: "approve" | "reject") => Promise<void>;
   onExplain: (sql: string, question: string) => Promise<string>;
 }) {
   const live = msg.status === "streaming";
@@ -38,6 +42,9 @@ export default function AnswerCard({ msg, models, onFeedback, onFollowUp, onRetr
   const otherModel = models.find((m) => m.available && m.id !== answeredBy && msg.model);
   const isRefusal = REFUSALS.has(msg.classification ?? "") || Boolean(msg.errorCode && !hasRows);
 
+  const mood: Mood = live ? "thinking" : msg.feedbackRating === "up" ? "happy"
+    : msg.feedbackRating === "down" || isRefusal || msg.status === "error" || msg.classification === "ambiguous" ? "puzzled" : "idle";
+
   async function copyAnswer() {
     await navigator.clipboard.writeText(msg.content);
     setCopied(true);
@@ -46,9 +53,10 @@ export default function AnswerCard({ msg, models, onFeedback, onFollowUp, onRetr
 
   return (
     <article className="group flex gap-3 animate-rise">
-      <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-accent/30 bg-accent/10 font-mono text-[11px] font-bold text-accent-fg">DG</div>
+      <GenieFace mood={mood} size={38} />
       <div className="min-w-0 flex-1 space-y-3">
-        {(usedSql || steps.length > 0) && <Pipeline steps={steps} live={live} stage={msg.stage} summary={summary} />}
+        {(usedSql || steps.length > 0) && <Pipeline steps={steps} live={live} stage={msg.stage} summary={summary}
+          thoughts={msg.thoughts} investigation={msg.investigation} />}
 
         {live && msg.waitSeconds ? (
           <p className="flex items-center gap-1.5 font-mono text-[11.5px] text-warn">
@@ -73,7 +81,7 @@ export default function AnswerCard({ msg, models, onFeedback, onFollowUp, onRetr
 
         {hasRows && (
           <ResultView key={`${msg.id}-${msg.rows!.length}`} columns={msg.columns!} rows={msg.rows!} chart={msg.chart}
-            truncated={msg.truncated} rowCount={msg.rowCount} question={msg.question} />
+            truncated={msg.truncated} rowCount={msg.rowCount} question={msg.question} onDraft={live ? undefined : onDraft} />
         )}
         {live && msg.sql && !hasRows && (
           <div className="h-40 animate-pulse rounded-xl border border-line bg-surface-2/40" aria-label="Running query" />
@@ -91,6 +99,10 @@ export default function AnswerCard({ msg, models, onFeedback, onFollowUp, onRetr
           ) : (
             <div className="prose-answer text-[14.5px] text-fg"><Markdown text={msg.content} /></div>
           )
+        )}
+
+        {!live && msg.tableChange && msg.feedbackMessageId && (
+          <TableChangeCard change={msg.tableChange} onDecide={(d) => onDecide(msg.feedbackMessageId!, d)} />
         )}
 
         {!live && msg.status === "done" && msg.sql && !isRefusal && <TrustPanel msg={msg} />}
@@ -121,7 +133,11 @@ export default function AnswerCard({ msg, models, onFeedback, onFollowUp, onRetr
             {msg.feedbackMessageId && (
               <>
                 <Button size="icon" aria-label="Helpful" title="Helpful" onClick={() => onFeedback(msg.feedbackMessageId!, "up")}
-                  className={msg.feedbackRating === "up" ? "text-ok" : ""}><ThumbsUp size={14} /></Button>
+                  className={`relative ${msg.feedbackRating === "up" ? "text-ok" : ""}`}><ThumbsUp size={14} />
+                  {msg.feedbackRating === "up" && [0, 60, 120, 180, 240, 300].map((a) => (
+                    <span key={a} aria-hidden style={{ "--a": `${a}deg` } as React.CSSProperties}
+                      className="pointer-events-none absolute left-2.5 top-1 animate-burst text-[11px] text-warn">★</span>
+                  ))}</Button>
                 <Button size="icon" aria-label="Not helpful" title="Not helpful" onClick={() => { onFeedback(msg.feedbackMessageId!, "down"); setAskComment(true); }}
                   className={msg.feedbackRating === "down" ? "text-bad" : ""}><ThumbsDown size={14} /></Button>
               </>
@@ -148,7 +164,7 @@ export default function AnswerCard({ msg, models, onFeedback, onFollowUp, onRetr
           <div className="flex flex-wrap gap-1.5">
             {msg.followUps!.map((f) => (
               <button key={f} type="button" onClick={() => onFollowUp(f)}
-                className="rounded-full border border-line px-3 py-1 text-left text-[12.5px] text-fg-muted transition-colors hover:border-accent/50 hover:bg-accent/5 hover:text-fg">
+                className="rounded-lg border border-dashed border-line-strong bg-surface-1 px-3 py-1 text-left text-[13px] text-fg-muted transition hover:-rotate-1 hover:border-solid hover:bg-marker/30 hover:text-fg">
                 {f}
               </button>
             ))}

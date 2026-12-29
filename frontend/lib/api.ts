@@ -1,5 +1,6 @@
 import type {
   AnalyticsPayload, ChatResponsePayload, Conversation, DashboardLog, DashboardMetrics, DomainPayload,
+  ColumnType, DataRefresh, TableChange, UserTable,
   FreshnessEntry, HistoryMessagePayload, KillSwitchState, ModelProvider, ModelsPayload, Row, SchemaPayload, ChartSpec, Step,
 } from "./types";
 
@@ -41,6 +42,10 @@ export const renameConversation = (cid: string, title: string) =>
   sendJson("PATCH", `/api/conversations/${encodeURIComponent(cid)}`, { title }, "Could not rename");
 export const deleteConversation = (cid: string) =>
   sendJson("DELETE", `/api/conversations/${encodeURIComponent(cid)}`, undefined, "Could not delete");
+/** The user's decision on a table change proposed in the chat. */
+export const decideTableChange = (messageId: string, decision: "approve" | "reject") =>
+  sendJson<{ status: TableChange["status"]; result: string }>("POST", `/api/table-changes/${encodeURIComponent(messageId)}`,
+    { decision }, "Could not do that");
 export const postFeedback = (messageId: string, rating: "up" | "down", comment?: string) =>
   sendJson("POST", "/api/feedback", { message_id: messageId, rating, comment }, "Feedback failed");
 /** Admin only: the answer's question and SQL join the verified examples (the server checks them first). */
@@ -59,6 +64,34 @@ export const getKillSwitch = () => getJson<KillSwitchState>("/api/admin/kill-swi
 export const setKillSwitch = (enabled: boolean | null, reason: string) =>
   sendJson<KillSwitchState>("POST", "/api/admin/kill-switch", { enabled, reason }, "Could not change the kill switch");
 
+export const getDataRefresh = () => getJson<DataRefresh>("/api/data-refresh", "Could not load the update status");
+export const startDataRefresh = () =>
+  sendJson<{ started: boolean }>("POST", "/api/admin/data-refresh", undefined, "Could not start the update");
+
+// Tables people create on the Data page.
+const tablePath = (name: string, rest = "") => `/api/tables/${encodeURIComponent(name)}${rest}`;
+export const listUserTables = () => getJson<{ enabled: boolean; tables: UserTable[] }>("/api/tables", "Could not load your tables");
+export const createUserTable = (body: {
+  name: string; description?: string; columns?: Array<{ name: string; type: ColumnType }>; csv?: string;
+}) => sendJson<UserTable>("POST", "/api/tables", body, "Table not created");
+export const alterUserTable = (name: string, body: {
+  action: "rename" | "describe" | "add_column" | "rename_column" | "drop_column";
+  column?: string; new_name?: string; type?: ColumnType; description?: string;
+}) => sendJson<UserTable>("PATCH", tablePath(name), body, "Table not changed");
+export const dropUserTable = (name: string, confirm: string) =>
+  sendJson("POST", tablePath(name, "/drop"), { confirm }, "Table not deleted");
+export const truncateUserTable = (name: string, confirm: string) =>
+  sendJson<{ removed: number }>("POST", tablePath(name, "/truncate"), { confirm }, "Table not emptied");
+export const getUserRows = (name: string, q: { limit: number; offset: number; sort: string; desc: boolean }) =>
+  getJson<{ rows: Row[]; total: number }>(
+    tablePath(name, `/rows?limit=${q.limit}&offset=${q.offset}&sort=${encodeURIComponent(q.sort)}&desc=${q.desc}`), "Could not load the rows");
+export const addUserRows = (name: string, body: { rows?: Row[]; csv?: string }) =>
+  sendJson<{ added: number }>("POST", tablePath(name, "/rows"), body, "Rows not added");
+export const updateUserRow = (name: string, id: number, values: Row) =>
+  sendJson<{ row: Row }>("PATCH", tablePath(name, `/rows/${id}`), { values }, "Row not saved");
+export const deleteUserRows = (name: string, ids: number[]) =>
+  sendJson<{ deleted: number }>("POST", tablePath(name, "/rows/delete"), { ids }, "Rows not deleted");
+
 export interface StreamHandlers {
   onStatus?: (stage: string) => void;
   onStep?: (step: Step) => void;
@@ -66,6 +99,7 @@ export interface StreamHandlers {
   onSql?: (sql: { sql: string; tables: string[]; repaired: boolean; cached: boolean }) => void;
   onResult?: (result: { columns: string[]; rows: Row[]; row_count: number; truncated: boolean; chart: ChartSpec }) => void;
   onWait?: (wait: { reason: string; seconds: number }) => void;
+  onThought?: (text: string) => void;
   onFinal: (payload: ChatResponsePayload) => void;
   onError: (message: string) => void;
 }
@@ -102,6 +136,7 @@ export function streamChat(message: string, conversationId: string | undefined, 
           case "sql": handlers.onSql?.(data); break;
           case "result": handlers.onResult?.(data); break;
           case "wait": handlers.onWait?.(data); break;
+          case "thought": handlers.onThought?.(data.text); break;
           case "final": finished = true; handlers.onFinal(data); break;
           case "error": finished = true; handlers.onError(data.message || "The workflow failed."); break;
         }

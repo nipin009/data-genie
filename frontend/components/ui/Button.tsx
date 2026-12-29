@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes } from "react";
+import { forwardRef, type ButtonHTMLAttributes } from "react";
 
 type Variant = "ghost" | "outline" | "solid" | "subtle";
 
@@ -9,14 +9,16 @@ const STYLES: Record<Variant, string> = {
   subtle: "bg-surface-2 text-fg-muted hover:bg-surface-3 hover:text-fg",
 };
 
-export function Button({ variant = "ghost", className = "", size = "sm", ...props }:
-  ButtonHTMLAttributes<HTMLButtonElement> & { variant?: Variant; size?: "xs" | "sm" | "icon" }) {
+/** Forwards its ref: Radix menus position themselves from the trigger element. */
+export const Button = forwardRef<HTMLButtonElement,
+  ButtonHTMLAttributes<HTMLButtonElement> & { variant?: Variant; size?: "xs" | "sm" | "icon" }>(function Button(
+  { variant = "ghost", className = "", size = "sm", ...props }, ref) {
   const sizing = size === "xs" ? "h-7 px-2 text-[12px] gap-1" : size === "icon" ? "h-8 w-8 justify-center" : "h-8 px-2.5 text-[13px] gap-1.5";
   return (
-    <button type="button" {...props}
+    <button ref={ref} type="button" {...props}
       className={`inline-flex shrink-0 items-center rounded-lg transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent/50 disabled:pointer-events-none disabled:opacity-45 ${sizing} ${STYLES[variant]} ${className}`} />
   );
-}
+});
 
 export function Badge({ children, tone = "muted", className = "", title }:
   { children: React.ReactNode; tone?: "muted" | "accent" | "ok" | "warn" | "bad"; className?: string; title?: string }) {

@@ -78,7 +78,7 @@ export default function SqlBlock({ sql, tables = [], repaired, cached, live, def
       )}
       {(explanation || explainError) && (
         <div className="border-t border-line/70 bg-accent/5 px-4 py-2 text-[13px]">
-          <p className="mb-1 flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-accent-fg"><Sparkles size={12} /> In plain English</p>
+          <p className="mb-1 flex items-center gap-1.5 text-[13px] font-semibold text-accent-fg"><Sparkles size={12} /> In plain English</p>
           {explanation ? <div className="prose-answer text-fg-muted"><Markdown text={explanation} /></div> : <p className="text-bad">{explainError}</p>}
         </div>
       )}

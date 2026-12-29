@@ -1,6 +1,6 @@
 "use client";
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
-import { ArrowUp, Square } from "lucide-react";
+import { ArrowUp, Pencil, Square } from "lucide-react";
 import type { ModelOption, ModelProvider } from "../../lib/types";
 import ModelPicker from "./ModelPicker";
 
@@ -21,9 +21,9 @@ const Composer = forwardRef<ComposerHandle, {
   }, [value]);
 
   return (
-    <div className="rounded-2xl border border-line-strong bg-surface-1 shadow-lg shadow-black/5 transition-colors focus-within:border-accent/60">
+    <div className="rounded-2xl border border-line-strong bg-surface-1 shadow-sketch transition focus-within:border-accent focus-within:shadow-sketch-lg">
       <div className="flex items-start gap-2 px-3 pt-3">
-        <span className="mt-[3px] select-none font-mono text-[13px] font-semibold text-accent-fg">&gt;</span>
+        <Pencil size={17} aria-hidden className={`ml-1 mt-1 shrink-0 text-accent-fg transition-transform ${value.length % 2 ? "-rotate-12" : "rotate-6"}`} />
         <textarea ref={area} value={value} rows={1} autoFocus maxLength={2000}
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={(e) => {
@@ -33,11 +33,11 @@ const Composer = forwardRef<ComposerHandle, {
             }
           }}
           placeholder={placeholder} aria-label="Ask a question about your data"
-          className="max-h-[200px] min-h-[24px] flex-1 resize-none bg-transparent text-[14.5px] leading-6 text-fg outline-none placeholder:text-fg-subtle" />
+          className="max-h-[200px] min-h-[24px] flex-1 resize-none bg-transparent text-[15.5px] leading-6 text-fg outline-none placeholder:text-fg-subtle" />
       </div>
-      <div className="flex items-center gap-2 px-2 pb-2 pt-1">
+      <div className="flex items-center gap-2 px-4 pb-2.5 pt-1">
         <ModelPicker models={models} value={model} onChange={onModel} disabled={busy} />
-        <span className="ml-auto hidden font-mono text-[10.5px] text-fg-subtle sm:block">↵ send · ⇧↵ new line</span>
+        <span className="ml-auto hidden text-[12px] text-fg-subtle sm:block">↵ send · ⇧↵ new line</span>
         {busy ? (
           <button type="button" onClick={onStop} aria-label="Stop"
             className="flex h-8 w-8 items-center justify-center rounded-lg bg-fg text-ink hover:opacity-90"><Square size={12} fill="currentColor" /></button>

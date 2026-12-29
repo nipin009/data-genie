@@ -1,6 +1,6 @@
 "use client";
 import { useMemo, useRef, useState } from "react";
-import { AreaChart as AreaIcon, BarChart3, Download, Image as ImageIcon, Info, LineChart as LineIcon, PieChart as PieIcon, Table2 } from "lucide-react";
+import { AreaChart as AreaIcon, BarChart3, Download, Eraser, Image as ImageIcon, Info, LineChart as LineIcon, PieChart as PieIcon, Table2, X, ZoomIn } from "lucide-react";
 import type { ChartSpec, Row } from "../../lib/types";
 import { chartChoices, chartData } from "../../lib/chart";
 import { download, slug, toCsv } from "../../lib/format";
@@ -14,8 +14,9 @@ type Kind = "bar" | "line" | "area" | "pie";
 const ICONS = { bar: BarChart3, line: LineIcon, area: AreaIcon, pie: PieIcon } as const;
 
 /** Chart / table switcher for one result, with CSV and PNG export. */
-export default function ResultView({ columns, rows, chart, truncated, rowCount, question }: {
+export default function ResultView({ columns, rows, chart, truncated, rowCount, question, onDraft }: {
   columns: string[]; rows: Row[]; chart?: ChartSpec; truncated?: boolean; rowCount?: number; question?: string;
+  onDraft?: (text: string) => void;
 }) {
   const spec: ChartSpec = chart ?? { type: "table" };
   const choices = useMemo(() => chartChoices(spec, columns, rows), [spec, columns, rows]);
@@ -26,6 +27,7 @@ export default function ResultView({ columns, rows, chart, truncated, rowCount, 
   const shaped = useMemo(() => chartData(spec, columns, rows), [spec, columns, rows]);
   const chartRef = useRef<HTMLDivElement>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [picked, setPicked] = useState<string | null>(null);
   const isKpi = rows.length === 1 && (spec.type === "kpi" || spec.type === "table");
   const name = slug(question || "result");
 
@@ -83,8 +85,17 @@ export default function ResultView({ columns, rows, chart, truncated, rowCount, 
       </div>
       <div className="p-3">
         {view === "chart" && activeKind && shaped
-          ? <ChartPanel ref={chartRef} kind={activeKind} shaped={shaped} series={Boolean(spec.series)} />
+          ? <ChartPanel ref={chartRef} kind={activeKind} shaped={shaped} series={Boolean(spec.series)}
+              onPick={onDraft ? setPicked : undefined} />
           : <ResultTable columns={columns} rows={rows} />}
+        {view === "chart" && activeKind && onDraft && (picked ? (
+          <div key={picked} className="mt-2 flex animate-rise flex-wrap items-center gap-2 text-[13px]">
+            <span className="bg-marker/40 px-1.5 font-semibold text-fg">{picked}</span>
+            <Button size="xs" variant="outline" onClick={() => onDraft(`Only for ${picked}`)}><ZoomIn size={13} /> Zoom in</Button>
+            <Button size="xs" variant="outline" onClick={() => onDraft(`Leave out ${picked}`)}><Eraser size={13} /> Leave it out</Button>
+            <Button size="xs" onClick={() => setPicked(null)} aria-label="Clear selection"><X size={13} /></Button>
+          </div>
+        ) : <p className="mt-1 text-[12.5px] text-fg-subtle">Click the chart to dig into one part of it.</p>)}
         {truncated && <p className="mt-2 text-[11.5px] text-warn">Only the first {rows.length} rows are shown: the result was capped at the row limit.</p>}
         {exportError && <p className="mt-2 text-[11.5px] text-bad">{exportError}</p>}
       </div>

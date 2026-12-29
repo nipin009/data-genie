@@ -14,6 +14,29 @@ export interface SchemaTable {
   primary_keys: string[];
   foreign_keys: Array<{ constrained_columns?: string[]; referred_table?: string; referred_columns?: string[] }>;
   row_count?: number | null;
+  /** Made by someone on the Data page, not part of the main dataset. */
+  created?: boolean;
+}
+
+export type ColumnType = "text" | "integer" | "decimal" | "date" | "boolean";
+
+/** A table made on the Data page. Every one has an automatic `id` key. */
+export interface UserTable {
+  name: string;
+  description: string;
+  row_count: number;
+  columns: Array<{ name: string; type: ColumnType }>;
+  updated_at: string;
+  can_edit: boolean;
+  hidden_in_chat: string[];
+}
+
+export interface DataRefresh {
+  live: boolean;
+  last_synced_at: string | null;
+  refresh_hours: number | null;
+  running: boolean;
+  error: string | null;
 }
 
 export interface SchemaPayload {
@@ -53,6 +76,28 @@ export interface Confidence {
   reasons: string[];
 }
 
+/** A change to the user's own table, proposed in the chat. "pending" waits for their approval. */
+export interface TableChange {
+  status: "need_info" | "pending" | "applying" | "applied" | "rejected" | "failed" | "replaced";
+  button?: string;
+  danger?: boolean;
+  result?: string;
+  /** This message is itself the typed decision, so its text already says what happened. */
+  reply?: boolean;
+  /** An earlier proposal that this answer decided or replaced. */
+  resolves?: { message_id: string; status: TableChange["status"]; result?: string };
+}
+
+/** One thing the answering loop did before it answered. */
+export interface Investigation {
+  kind: "look_up" | "query";
+  note: string;
+  words?: string[];
+  sql?: string;
+  ok?: boolean;
+  rows?: number | null;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -90,6 +135,10 @@ export interface ChatMessage {
   checks?: ResultCheck[];
   assumptions?: string[];
   confidence?: Confidence | null;
+  tableChange?: TableChange | null;
+  investigation?: Investigation[];
+  /** What the loop is doing right now, while the answer streams. */
+  thoughts?: string[];
 }
 
 export interface ChatResponsePayload {
@@ -122,6 +171,8 @@ export interface ChatResponsePayload {
   checks?: ResultCheck[];
   assumptions?: string[];
   confidence?: Confidence | null;
+  table_change?: TableChange | null;
+  investigation?: Investigation[];
 }
 
 export interface HistoryMessagePayload {
@@ -242,4 +293,5 @@ export interface DomainPayload {
   example_questions: string[];
   tables: number;
   as_of: string | null;
+  live?: boolean;
 }

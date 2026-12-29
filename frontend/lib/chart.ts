@@ -56,5 +56,5 @@ export function chartChoices(spec: ChartSpec, columns: string[], rows: Row[]): A
   return choices;
 }
 
-/** Colors for series: teal first (the query accent), then distinct hues that hold up on light and dark. */
-export const SERIES_COLORS = ["#14b8a6", "#8b5cf6", "#f59e0b", "#ec4899", "#0ea5e9", "#84cc16", "#f97316", "#d946ef"];
+/** Series colors, in a fixed colorblind-checked order. Each theme has its own steps (app/globals.css). */
+export const SERIES_COLORS = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `rgb(var(--series-${n}))`);

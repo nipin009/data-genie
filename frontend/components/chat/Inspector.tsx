@@ -21,7 +21,7 @@ export default function Inspector({ msg, onClose }: { msg: ChatMessage; onClose:
     <aside className="fixed inset-y-0 right-0 z-40 flex w-full max-w-xl flex-col border-l border-line bg-surface-1 shadow-2xl animate-rise">
       <header className="flex items-center gap-2 border-b border-line px-4 py-3">
         <div className="min-w-0 flex-1">
-          <p className="font-mono text-[10.5px] uppercase tracking-wider text-fg-subtle">Details</p>
+          <p className="text-[13px] font-semibold text-fg-subtle">Details</p>
           <p className="truncate text-[14px] font-medium text-fg">{msg.question}</p>
         </div>
         <button type="button" onClick={onClose} aria-label="Close" className="rounded-lg p-1.5 text-fg-muted hover:bg-surface-2"><X size={16} /></button>
@@ -37,7 +37,7 @@ export default function Inspector({ msg, onClose }: { msg: ChatMessage; onClose:
         </dl>
         {(msg.steps?.length ?? 0) > 0 && (
           <section>
-            <h3 className="mb-2 font-mono text-[11px] uppercase tracking-wider text-fg-subtle">Time per step</h3>
+            <h3 className="mb-2 text-[13px] font-semibold text-fg-subtle">Time per step</h3>
             <div className="space-y-1.5">
               {(() => {
                 const max = Math.max(...msg.steps!.map((s) => s.ms ?? 0), 1);
@@ -56,13 +56,13 @@ export default function Inspector({ msg, onClose }: { msg: ChatMessage; onClose:
         )}
         {msg.sql && (
           <section>
-            <h3 className="mb-2 font-mono text-[11px] uppercase tracking-wider text-fg-subtle">SQL</h3>
+            <h3 className="mb-2 text-[13px] font-semibold text-fg-subtle">SQL</h3>
             <SqlBlock sql={msg.sql} tables={msg.selectedTables} repaired={msg.sqlRepaired} cached={msg.cached} />
           </section>
         )}
         {(msg.rows?.length ?? 0) > 0 && (
           <section>
-            <h3 className="mb-2 font-mono text-[11px] uppercase tracking-wider text-fg-subtle">All rows</h3>
+            <h3 className="mb-2 text-[13px] font-semibold text-fg-subtle">All rows</h3>
             <ResultTable columns={msg.columns ?? []} rows={msg.rows ?? []} pageSize={25} />
           </section>
         )}
@@ -89,7 +89,7 @@ function VerifySection({ messageId, question }: { messageId: string; question: s
   }
   return (
     <section className="rounded-lg border border-line p-3">
-      <h3 className="mb-1 font-mono text-[11px] uppercase tracking-wider text-fg-subtle">Verified example (admins)</h3>
+      <h3 className="mb-1 text-[13px] font-semibold text-fg-subtle">Verified example (admins)</h3>
       <p className="mb-2 text-[12.5px] text-fg-muted">
         If this answer is right, save its question and SQL as a verified example. It is checked first: it must run,
         return data and stay clear of the benchmark questions.

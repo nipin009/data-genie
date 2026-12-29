@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { BarChart3, Database, MessageSquare, Moon, MoreHorizontal, PanelLeftClose, Pencil, Plus, Search, Sun, Trash2 } from "lucide-react";
 import type { Conversation } from "../../lib/types";
+import { GenieFace } from "../sketch/Genie";
 import { deleteConversation, listConversations, renameConversation } from "../../lib/api";
 
 function group(c: Conversation): string {
@@ -21,14 +22,14 @@ function group(c: Conversation): string {
 export function Logo() {
   return (
     <span className="flex items-center gap-2">
-      <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-accent font-mono text-[12px] font-bold text-accent-ink">DG</span>
-      <span className="text-[15px] font-semibold tracking-tight text-fg">Data Genie</span>
+      <GenieFace size={34} />
+      <span className="font-hand text-[19px] font-bold text-fg">Data Genie</span>
     </span>
   );
 }
 
 export function useTheme(): [boolean, () => void] {
-  const [dark, setDark] = useState(true);
+  const [dark, setDark] = useState(false);
   useEffect(() => { setDark(document.documentElement.classList.contains("dark")); }, []);
   return [dark, () => {
     const next = !document.documentElement.classList.contains("dark");
@@ -105,8 +106,8 @@ export default function Sidebar({ activeId, refreshKey = 0, onSelect, onNew, onC
       </div>
       <div className="px-3">
         <button type="button" onClick={newChat}
-          className="flex h-9 w-full items-center gap-2 rounded-lg border border-line bg-surface-1 px-3 text-[13px] font-medium text-fg transition-colors hover:border-accent/50 hover:bg-accent/5">
-          <Plus size={15} className="text-accent-fg" /> New question
+          className="flex h-9 w-full items-center gap-2 rounded-lg border border-line-strong bg-marker/50 px-3 text-[14px] font-semibold text-fg shadow-sketch transition hover:-rotate-1 hover:bg-marker/70 active:translate-y-0.5 active:shadow-none">
+          <Plus size={15} /> New question
         </button>
         <label className="mt-2 flex h-8 items-center gap-2 rounded-lg bg-surface-2/70 px-2.5 text-fg-subtle focus-within:text-fg">
           <Search size={13} />
@@ -117,7 +118,7 @@ export default function Sidebar({ activeId, refreshKey = 0, onSelect, onNew, onC
       <div className="mt-2 min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         {groups.map(([name, items]) => (
           <div key={name} className="mt-3">
-            <p className="px-2 pb-1 font-mono text-[10.5px] uppercase tracking-wider text-fg-subtle">{name}</p>
+            <p className="px-2 pb-1 text-[13px] font-semibold text-fg-subtle">{name}</p>
             {items.map((c) => (
               <div key={c.conversation_id}
                 className={`group flex items-center rounded-lg ${c.conversation_id === activeId ? "bg-surface-3 text-fg" : "text-fg-muted hover:bg-surface-2 hover:text-fg"}`}>
@@ -136,7 +137,7 @@ export default function Sidebar({ activeId, refreshKey = 0, onSelect, onNew, onC
                     <MoreHorizontal size={14} />
                   </Menu.Trigger>
                   <Menu.Portal>
-                    <Menu.Content align="start" sideOffset={4} className="z-50 min-w-36 rounded-lg border border-line-strong bg-surface-1 p-1 shadow-xl">
+                    <Menu.Content align="start" sideOffset={4} className="z-50 min-w-36 rounded-lg border border-line-strong bg-surface-1 p-1 shadow-sketch">
                       <Menu.Item onSelect={() => { setTitle(c.title); setRenaming(c.conversation_id); }}
                         className="flex cursor-default items-center gap-2 rounded-md px-2 py-1.5 text-[13px] text-fg outline-none data-[highlighted]:bg-surface-2"><Pencil size={13} /> Rename</Menu.Item>
                       <Menu.Item onSelect={() => void remove(c.conversation_id)}
@@ -160,7 +161,7 @@ export default function Sidebar({ activeId, refreshKey = 0, onSelect, onNew, onC
         ))}
         <button type="button" onClick={toggleTheme}
           className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-[13px] text-fg-muted hover:bg-surface-2 hover:text-fg">
-          {dark ? <Sun size={15} /> : <Moon size={15} />} {dark ? "Light theme" : "Dark theme"}
+          {dark ? <Sun size={15} /> : <Moon size={15} />} {dark ? "Paper" : "Chalkboard"}
         </button>
       </div>
     </nav>

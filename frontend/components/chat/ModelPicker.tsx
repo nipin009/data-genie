@@ -20,8 +20,8 @@ export default function ModelPicker({ models, value, disabled, onChange }: {
       </Menu.Trigger>
       <Menu.Portal>
         <Menu.Content side="top" align="start" sideOffset={8}
-          className="z-50 w-80 animate-rise rounded-xl border border-line-strong bg-surface-1 p-1 shadow-2xl shadow-black/20">
-          <Menu.Label className="px-2.5 pb-1.5 pt-2 font-mono text-[10.5px] uppercase tracking-wider text-fg-subtle">Model that writes the SQL</Menu.Label>
+          className="z-50 w-80 animate-rise rounded-xl border border-line-strong bg-surface-1 p-1 shadow-sketch-lg">
+          <Menu.Label className="px-2.5 pb-1.5 pt-2 text-[13px] font-semibold text-fg-subtle">Model that writes the SQL</Menu.Label>
           {models.map((m) => {
             const local = m.id === "ollama";
             return (
@@ -36,7 +36,7 @@ export default function ModelPicker({ models, value, disabled, onChange }: {
                   <span className="block text-[11.5px] leading-snug text-fg-subtle">
                     {!m.available && m.reason ? m.reason
                       : local ? "Runs on this computer; your question and schema stay here."
-                        : "Hosted by Google: the question and schema context are sent to Gemini."}
+                        : "Hosted by Google: the question, the schema and rows of the queries it tries are sent to Gemini. Your own tables' rows never are."}
                   </span>
                 </span>
                 {m.id === value && <Check size={15} className="mt-0.5 text-accent-fg" aria-label="selected" />}
