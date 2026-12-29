@@ -1,0 +1,328 @@
+# Questions worded the way people talk, not the way the tables are named.
+# (golden_nyc.yaml stays close to the schema's own words, so it cannot show whether everyday wording works.)
+#
+# reference_sql : one correct reading; `also`: other fair readings, any of which counts as correct.
+# match         : rows   - same rows as the reference (default, as in golden.yaml)
+#                 top    - the first row of the answer holds the reference's first row (a ranking or just the winner)
+#                 values - every reference value is somewhere in the answer (two numbers to compare, in any layout)
+# split         : dev     - may be looked at while improving the app
+#                 heldout - only for the final score. Do not tune prompts, guidance or synonyms on these.
+# Keep these questions out of the semantic layer's examples.
+questions:
+- id: ED01
+  split: dev
+  category: ranking
+  match: top
+  question: Where do cyclists get hurt the most?
+  reference_sql: SELECT b.borough_name FROM crashes c JOIN boroughs b ON b.borough_id = c.borough_id GROUP BY 1 ORDER BY SUM(c.cyclists_injured) DESC LIMIT 1
+  also:
+  - SELECT zip_code FROM crashes WHERE zip_code IS NOT NULL GROUP BY 1 ORDER BY SUM(cyclists_injured) DESC LIMIT 1
+  - SELECT on_street FROM crashes WHERE on_street IS NOT NULL GROUP BY 1 ORDER BY SUM(cyclists_injured) DESC LIMIT 1
+- id: ED02
+  split: dev
+  category: value
+  match: values
+  question: How many eateries were caught with rats?
+  reference_sql: SELECT COUNT(DISTINCT i.restaurant_id) AS n FROM inspection_violations v JOIN restaurant_inspections i ON i.inspection_id = v.inspection_id WHERE v.violation_code = '04K'
+- id: ED03
+  split: dev
+  category: ranking
+  match: top
+  question: Which part of the city complains the most per person?
+  reference_sql: SELECT b.borough_name FROM service_requests s JOIN boroughs b ON b.borough_id = s.borough_id GROUP BY b.borough_name, b.population_2020 ORDER BY COUNT(*) * 1.0 / b.population_2020 DESC LIMIT 1
+- id: ED04
+  split: dev
+  category: value
+  match: values
+  question: How many times has mould in flats been reported?
+  reference_sql: SELECT COUNT(*) AS n FROM housing_problems WHERE minor_category = 'MOLD'
+  also:
+  - SELECT COUNT(DISTINCT complaint_id) AS n FROM housing_problems WHERE minor_category = 'MOLD'
+  - SELECT COUNT(*) AS n FROM service_requests WHERE descriptor = 'MOLD'
+- id: ED05
+  split: dev
+  category: ranking
+  match: top
+  question: Which pizza place in Queens got the worst hygiene score?
+  reference_sql: SELECT r.restaurant_name FROM restaurants r JOIN restaurant_inspections i ON i.restaurant_id = r.restaurant_id JOIN boroughs b ON b.borough_id = r.borough_id WHERE r.cuisine = 'Pizza' AND b.borough_name = 'Queens' AND i.score IS NOT NULL ORDER BY i.score DESC LIMIT 1
+- id: ED06
+  split: dev
+  category: comparison
+  match: values
+  question: Is the city getting louder? Compare this year with last year.
+  reference_sql: SELECT SUM(CASE WHEN c.year = 2025 THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN c.year = 2026 THEN 1 ELSE 0 END) AS b FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id JOIN calendar c ON c.date_key = s.created_date WHERE t.complaint_group = 'Noise'
+  also:
+  - SELECT SUM(CASE WHEN s.created_date < DATE '2026-01-01' AND s.created_date <= CURRENT_DATE - INTERVAL '1 year' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN s.created_date >= DATE '2026-01-01' THEN 1 ELSE 0 END) AS b FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id WHERE t.complaint_group = 'Noise'
+- id: ED07
+  split: dev
+  category: ranking
+  match: top
+  question: What do people in Staten Island moan about most?
+  reference_sql: SELECT t.complaint_type FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id JOIN boroughs b ON b.borough_id = s.borough_id WHERE b.borough_name = 'Staten Island' GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+  also:
+  - SELECT t.complaint_group FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id JOIN boroughs b ON b.borough_id = s.borough_id WHERE b.borough_name = 'Staten Island' GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+- id: ED08
+  split: dev
+  category: time
+  match: values
+  question: How many folks died on the roads last year?
+  reference_sql: SELECT SUM(persons_killed) AS n FROM crashes WHERE crash_date >= DATE '2025-01-01' AND crash_date < DATE '2026-01-01'
+- id: ED09
+  split: dev
+  category: ranking
+  match: top
+  question: What time of day is the most dangerous to be on the road?
+  reference_sql: SELECT crash_hour FROM crashes WHERE crash_hour IS NOT NULL GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+  also:
+  - SELECT crash_hour FROM crashes WHERE crash_hour IS NOT NULL GROUP BY 1 ORDER BY SUM(persons_injured) DESC LIMIT 1
+  - SELECT crash_hour FROM crashes WHERE crash_hour IS NOT NULL GROUP BY 1 ORDER BY SUM(persons_killed) DESC LIMIT 1
+  - SELECT crash_hour FROM crashes WHERE crash_hour IS NOT NULL GROUP BY 1 ORDER BY SUM(persons_injured + persons_killed) DESC LIMIT 1
+- id: ED10
+  split: dev
+  category: ranking
+  match: top
+  question: Which car brand is in the most accidents?
+  reference_sql: SELECT vehicle_make FROM crash_vehicles WHERE vehicle_make IS NOT NULL GROUP BY 1 ORDER BY COUNT(DISTINCT crash_id) DESC LIMIT 1
+  also:
+  - SELECT vehicle_make FROM crash_vehicles WHERE vehicle_make IS NOT NULL GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+- id: ED11
+  split: dev
+  category: comparison
+  match: values
+  question: Do drunk drivers cause more crashes than people driving too fast?
+  reference_sql: SELECT SUM(CASE WHEN primary_factor = 'Alcohol Involvement' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN primary_factor = 'Unsafe Speed' THEN 1 ELSE 0 END) AS b FROM crashes
+  also:
+  - SELECT COUNT(DISTINCT CASE WHEN contributing_factor = 'Alcohol Involvement' THEN crash_id END) AS a, COUNT(DISTINCT CASE WHEN contributing_factor = 'Unsafe Speed' THEN crash_id END) AS b FROM crash_vehicles
+  - SELECT SUM(CASE WHEN contributing_factor = 'Alcohol Involvement' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN contributing_factor = 'Unsafe Speed' THEN 1 ELSE 0 END) AS b FROM crash_vehicles
+- id: ED12
+  split: dev
+  category: value
+  match: values
+  question: How long does it take to get a pothole fixed on average?
+  reference_sql: SELECT AVG(resolution_hours) AS h FROM service_requests WHERE descriptor = 'Pothole'
+  also:
+  - SELECT AVG(resolution_hours) / 24 AS d FROM service_requests WHERE descriptor = 'Pothole'
+  - SELECT AVG(resolution_hours) AS h FROM service_requests WHERE descriptor ILIKE '%pothole%'
+  - SELECT AVG(resolution_hours) / 24 AS d FROM service_requests WHERE descriptor ILIKE '%pothole%'
+- id: ED13
+  split: dev
+  category: ranking
+  match: top
+  question: Which building has had the most trouble with no heating?
+  reference_sql: SELECT b.building_address FROM housing_problems p JOIN housing_complaints c ON c.complaint_id = p.complaint_id JOIN buildings b ON b.building_id = c.building_id WHERE p.major_category = 'HEAT/HOT WATER' GROUP BY b.building_id, b.building_address ORDER BY COUNT(*) DESC LIMIT 1
+  also:
+  - SELECT b.building_address FROM housing_problems p JOIN housing_complaints c ON c.complaint_id = p.complaint_id JOIN buildings b ON b.building_id = c.building_id WHERE p.major_category = 'HEAT/HOT WATER' GROUP BY b.building_id, b.building_address ORDER BY COUNT(DISTINCT c.complaint_id) DESC LIMIT 1
+- id: ED14
+  split: dev
+  category: time
+  match: values
+  question: How many restaurants got shut down this year?
+  reference_sql: SELECT COUNT(DISTINCT restaurant_id) AS n FROM restaurant_inspections WHERE action LIKE 'Establishment Closed%' AND inspection_date >= DATE '2026-01-01'
+  also:
+  - SELECT COUNT(DISTINCT restaurant_id) AS n FROM restaurant_inspections WHERE action ILIKE '%closed%' AND inspection_date >= DATE '2026-01-01'
+  - SELECT COUNT(*) AS n FROM restaurant_inspections WHERE action LIKE 'Establishment Closed%' AND inspection_date >= DATE '2026-01-01'
+  - SELECT COUNT(*) AS n FROM restaurant_inspections WHERE action ILIKE '%closed%' AND inspection_date >= DATE '2026-01-01'
+- id: ED15
+  split: dev
+  category: comparison
+  match: values
+  question: Are pizza places cleaner than Chinese restaurants?
+  reference_sql: SELECT AVG(CASE WHEN r.cuisine = 'Pizza' THEN i.score END) AS a, AVG(CASE WHEN r.cuisine = 'Chinese' THEN i.score END) AS b FROM restaurant_inspections i JOIN restaurants r ON r.restaurant_id = i.restaurant_id
+- id: ED16
+  split: dev
+  category: comparison
+  match: values
+  question: Do more crashes happen on weekdays or weekends?
+  reference_sql: SELECT SUM(CASE WHEN c.is_weekend THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN c.is_weekend THEN 0 ELSE 1 END) AS b FROM crashes x JOIN calendar c ON c.date_key = x.crash_date
+  also:
+  - SELECT SUM(CASE WHEN c.is_weekend THEN 1 ELSE 0 END) * 1.0 / COUNT(DISTINCT CASE WHEN c.is_weekend THEN c.date_key END) AS a, SUM(CASE WHEN c.is_weekend THEN 0 ELSE 1 END) * 1.0 / COUNT(DISTINCT CASE WHEN c.is_weekend THEN NULL ELSE c.date_key END) AS b FROM crashes x JOIN calendar c ON c.date_key = x.crash_date
+- id: ED17
+  split: dev
+  category: value
+  match: values
+  question: How many SUVs were in accidents in Brooklyn?
+  reference_sql: SELECT COUNT(*) AS n FROM crash_vehicles v JOIN boroughs b ON b.borough_id = v.borough_id WHERE v.vehicle_type = 'Station Wagon/Sport Utility Vehicle' AND b.borough_name = 'Brooklyn'
+  also:
+  - SELECT COUNT(DISTINCT v.crash_id) AS n FROM crash_vehicles v JOIN boroughs b ON b.borough_id = v.borough_id WHERE v.vehicle_type = 'Station Wagon/Sport Utility Vehicle' AND b.borough_name = 'Brooklyn'
+- id: ED18
+  split: dev
+  category: comparison
+  match: values
+  question: Who gets more complaints to deal with, the police or the housing department?
+  reference_sql: SELECT SUM(CASE WHEN agency_code = 'NYPD' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN agency_code = 'HPD' THEN 1 ELSE 0 END) AS b FROM service_requests
+- id: ED19
+  split: dev
+  category: value
+  match: values
+  question: How many gripes were there about loud parties and music?
+  reference_sql: SELECT COUNT(*) AS n FROM service_requests WHERE descriptor = 'Loud Music/Party'
+  also:
+  - SELECT COUNT(*) AS n FROM service_requests WHERE descriptor ILIKE '%music%'
+  - SELECT COUNT(*) AS n FROM service_requests WHERE descriptor ILIKE '%music%' OR descriptor ILIKE '%party%'
+  - SELECT COUNT(*) AS n FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id WHERE t.complaint_group = 'Noise' AND (s.descriptor ILIKE '%music%' OR s.descriptor ILIKE '%party%')
+- id: ED20
+  split: dev
+  category: ranking
+  match: top
+  question: Where is the most new building work going on?
+  reference_sql: SELECT b.borough_name FROM building_permits p JOIN boroughs b ON b.borough_id = p.borough_id WHERE p.filing_reason = 'Initial Permit' GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+  also:
+  - SELECT neighborhood FROM building_permits WHERE filing_reason = 'Initial Permit' AND neighborhood IS NOT NULL GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+  - SELECT neighborhood FROM building_permits WHERE neighborhood IS NOT NULL GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+  - SELECT zip_code FROM building_permits WHERE filing_reason = 'Initial Permit' AND zip_code IS NOT NULL GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+- id: ED21
+  split: dev
+  category: value
+  match: values
+  question: What percentage of complaints get sorted within a day?
+  reference_sql: SELECT SUM(CASE WHEN resolution_hours <= 24 THEN 1 ELSE 0 END) * 100.0 / COUNT(*) AS p FROM service_requests
+  also:
+  - SELECT SUM(CASE WHEN resolution_hours <= 24 THEN 1 ELSE 0 END) * 100.0 / COUNT(closed_at) AS p FROM service_requests
+  - SELECT SUM(CASE WHEN resolution_hours < 24 THEN 1 ELSE 0 END) * 100.0 / COUNT(*) AS p FROM service_requests
+  - SELECT SUM(CASE WHEN resolution_hours <= 24 THEN 1 ELSE 0 END) * 100.0 / COUNT(resolution_hours) AS p FROM service_requests
+- id: ED22
+  split: dev
+  category: time
+  match: top
+  question: Which month was the quietest for crashes last year?
+  reference_sql: SELECT c.month_start FROM crashes x JOIN calendar c ON c.date_key = x.crash_date WHERE c.year = 2025 GROUP BY 1 ORDER BY COUNT(*) LIMIT 1
+  also:
+  - SELECT c.month FROM crashes x JOIN calendar c ON c.date_key = x.crash_date WHERE c.year = 2025 GROUP BY 1 ORDER BY COUNT(*) LIMIT 1
+  - SELECT c.month_name FROM crashes x JOIN calendar c ON c.date_key = x.crash_date WHERE c.year = 2025 GROUP BY 1 ORDER BY COUNT(*) LIMIT 1
+- id: ED23
+  split: dev
+  category: comparison
+  match: values
+  question: Are more people killed while walking or while riding a bike?
+  reference_sql: SELECT SUM(pedestrians_killed) AS a, SUM(cyclists_killed) AS b FROM crashes
+  also:
+  - SELECT SUM(CASE WHEN person_type = 'Pedestrian' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN person_type = 'Bicyclist' THEN 1 ELSE 0 END) AS b FROM crash_people WHERE injury_status = 'Killed'
+- id: ED24
+  split: dev
+  category: time
+  match: values
+  question: How many homes were left without heating or hot water in January 2026?
+  reference_sql: SELECT COUNT(*) AS n FROM housing_problems WHERE major_category = 'HEAT/HOT WATER' AND received_date >= DATE '2026-01-01' AND received_date < DATE '2026-02-01'
+  also:
+  - SELECT COUNT(DISTINCT complaint_id) AS n FROM housing_problems WHERE major_category = 'HEAT/HOT WATER' AND received_date >= DATE '2026-01-01' AND received_date < DATE '2026-02-01'
+  - SELECT COUNT(DISTINCT c.building_id) AS n FROM housing_problems p JOIN housing_complaints c ON c.complaint_id = p.complaint_id WHERE p.major_category = 'HEAT/HOT WATER' AND p.received_date >= DATE '2026-01-01' AND p.received_date < DATE '2026-02-01'
+  - SELECT COUNT(*) AS n FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id WHERE t.complaint_type = 'Heat/Hot Water' AND s.created_date >= DATE '2026-01-01' AND s.created_date < DATE '2026-02-01'
+
+- id: EH01
+  split: heldout
+  category: ranking
+  match: top
+  question: Which bit of town has the worst rat problem?
+  reference_sql: SELECT b.borough_name FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id JOIN boroughs b ON b.borough_id = s.borough_id WHERE t.complaint_type = 'Rodent' GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+  also:
+  - SELECT zip_code FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id WHERE t.complaint_type = 'Rodent' AND zip_code IS NOT NULL GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+  - SELECT b.borough_name FROM service_requests s JOIN boroughs b ON b.borough_id = s.borough_id WHERE s.descriptor = 'Rat Sighting' GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+  - SELECT zip_code FROM service_requests WHERE descriptor = 'Rat Sighting' AND zip_code IS NOT NULL GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+  - SELECT b.borough_name FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id JOIN boroughs b ON b.borough_id = s.borough_id WHERE t.complaint_type = 'Rodent' GROUP BY b.borough_name, b.population_2020 ORDER BY COUNT(*) * 1.0 / b.population_2020 DESC LIMIT 1
+- id: EH02
+  split: heldout
+  category: value
+  match: values
+  question: How many coffee shops are there in Manhattan?
+  reference_sql: SELECT COUNT(*) AS n FROM restaurants r JOIN boroughs b ON b.borough_id = r.borough_id WHERE r.cuisine = 'Coffee/Tea' AND b.borough_name = 'Manhattan'
+- id: EH03
+  split: heldout
+  category: comparison
+  match: values
+  question: Did fewer people get hurt in crashes this year than last year?
+  reference_sql: SELECT SUM(CASE WHEN c.year = 2025 THEN x.persons_injured ELSE 0 END) AS a, SUM(CASE WHEN c.year = 2026 THEN x.persons_injured ELSE 0 END) AS b FROM crashes x JOIN calendar c ON c.date_key = x.crash_date
+  also:
+  - SELECT SUM(CASE WHEN crash_date <= CURRENT_DATE - INTERVAL '1 year' THEN persons_injured ELSE 0 END) AS a, SUM(CASE WHEN crash_date >= DATE '2026-01-01' THEN persons_injured ELSE 0 END) AS b FROM crashes
+- id: EH04
+  split: heldout
+  category: value
+  match: values
+  question: How often did inspectors find mice in Brooklyn restaurants?
+  reference_sql: SELECT COUNT(*) AS n FROM inspection_violations v JOIN boroughs b ON b.borough_id = v.borough_id WHERE v.violation_code = '04L' AND b.borough_name = 'Brooklyn'
+  also:
+  - SELECT COUNT(DISTINCT i.restaurant_id) AS n FROM inspection_violations v JOIN restaurant_inspections i ON i.inspection_id = v.inspection_id JOIN boroughs b ON b.borough_id = i.borough_id WHERE v.violation_code = '04L' AND b.borough_name = 'Brooklyn'
+- id: EH05
+  split: heldout
+  category: value
+  match: values
+  question: How old is the typical person injured in a crash?
+  reference_sql: SELECT AVG(age) AS a FROM crash_people WHERE injury_status = 'Injured'
+  also:
+  - SELECT MIN(r.age) AS a FROM (SELECT age, ROW_NUMBER() OVER (ORDER BY age) AS rn, COUNT(*) OVER () AS n FROM crash_people WHERE injury_status = 'Injured' AND age IS NOT NULL) r WHERE r.rn * 2 >= r.n
+- id: EH06
+  split: heldout
+  category: comparison
+  match: values
+  question: Is there more plumbing work or solar work being done?
+  reference_sql: SELECT SUM(CASE WHEN work_type = 'Plumbing' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN work_type = 'Solar' THEN 1 ELSE 0 END) AS b FROM permit_work_types
+- id: EH07
+  split: heldout
+  category: ranking
+  match: top
+  question: What street has the most smash-ups?
+  reference_sql: SELECT on_street FROM crashes WHERE on_street IS NOT NULL GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+- id: EH08
+  split: heldout
+  category: value
+  match: rows
+  question: How many people grumbled about a blocked fire hydrant in each borough?
+  reference_sql: SELECT b.borough_name, COUNT(*) AS n FROM service_requests s JOIN boroughs b ON b.borough_id = s.borough_id WHERE s.descriptor = 'Blocked Hydrant' GROUP BY 1
+- id: EH09
+  split: heldout
+  category: comparison
+  match: values
+  question: Do people ring up more or go online to complain?
+  reference_sql: SELECT SUM(CASE WHEN channel = 'PHONE' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN channel = 'ONLINE' THEN 1 ELSE 0 END) AS b FROM service_requests
+  also:
+  - SELECT SUM(CASE WHEN channel = 'PHONE' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN channel IN ('ONLINE', 'MOBILE') THEN 1 ELSE 0 END) AS b FROM service_requests
+- id: EH10
+  split: heldout
+  category: time
+  match: values
+  question: How many cabs crashed last year?
+  reference_sql: SELECT COUNT(*) AS n FROM crash_vehicles WHERE vehicle_type = 'Taxi' AND crash_date >= DATE '2025-01-01' AND crash_date < DATE '2026-01-01'
+  also:
+  - SELECT COUNT(DISTINCT crash_id) AS n FROM crash_vehicles WHERE vehicle_type = 'Taxi' AND crash_date >= DATE '2025-01-01' AND crash_date < DATE '2026-01-01'
+- id: EH11
+  split: heldout
+  category: value
+  match: values
+  question: How many of the really dangerous housing violations still haven't been fixed?
+  reference_sql: SELECT COUNT(*) AS n FROM housing_violations WHERE violation_class = 'C' AND violation_status = 'Open'
+- id: EH12
+  split: heldout
+  category: value
+  match: values
+  question: How much does the priciest building job cost?
+  reference_sql: SELECT MAX(estimated_cost) AS n FROM building_permits
+- id: EH13
+  split: heldout
+  category: value
+  match: values
+  question: How many motorbikes were in crashes in the Bronx?
+  reference_sql: SELECT COUNT(*) AS n FROM crash_vehicles v JOIN boroughs b ON b.borough_id = v.borough_id WHERE v.vehicle_type = 'Motorcycle' AND b.borough_name = 'Bronx'
+  also:
+  - SELECT COUNT(DISTINCT v.crash_id) AS n FROM crash_vehicles v JOIN boroughs b ON b.borough_id = v.borough_id WHERE v.vehicle_type = 'Motorcycle' AND b.borough_name = 'Bronx'
+  - SELECT COUNT(*) AS n FROM crash_vehicles v JOIN boroughs b ON b.borough_id = v.borough_id WHERE v.vehicle_type ILIKE '%motorcycle%' AND b.borough_name = 'Bronx'
+  - SELECT COUNT(*) AS n FROM crash_vehicles v JOIN boroughs b ON b.borough_id = v.borough_id WHERE (v.vehicle_type ILIKE '%motorbike%' OR v.vehicle_type ILIKE '%motorcycle%') AND b.borough_name = 'Bronx'
+- id: EH14
+  split: heldout
+  category: ranking
+  match: top
+  question: On which day of the week do folks complain the most?
+  reference_sql: SELECT c.day_name FROM service_requests s JOIN calendar c ON c.date_key = s.created_date GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1
+- id: EH15
+  split: heldout
+  category: ranking
+  match: top
+  question: Which borough is deadliest for its size?
+  reference_sql: SELECT b.borough_name FROM crashes c JOIN boroughs b ON b.borough_id = c.borough_id GROUP BY b.borough_name, b.population_2020 ORDER BY SUM(c.persons_killed) * 1.0 / b.population_2020 DESC LIMIT 1
+- id: EH16
+  split: heldout
+  category: comparison
+  match: values
+  question: Is Queens noisier than Brooklyn for the number of people living there?
+  reference_sql: SELECT COUNT(CASE WHEN b.borough_name = 'Queens' THEN 1 END) * 100000.0 / MAX(CASE WHEN b.borough_name = 'Queens' THEN b.population_2020 END) AS a, COUNT(CASE WHEN b.borough_name = 'Brooklyn' THEN 1 END) * 100000.0 / MAX(CASE WHEN b.borough_name = 'Brooklyn' THEN b.population_2020 END) AS b FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id JOIN boroughs b ON b.borough_id = s.borough_id WHERE t.complaint_group = 'Noise'
+  also:
+  - SELECT COUNT(CASE WHEN b.borough_name = 'Queens' THEN 1 END) * 1000.0 / MAX(CASE WHEN b.borough_name = 'Queens' THEN b.population_2020 END) AS a, COUNT(CASE WHEN b.borough_name = 'Brooklyn' THEN 1 END) * 1000.0 / MAX(CASE WHEN b.borough_name = 'Brooklyn' THEN b.population_2020 END) AS b FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id JOIN boroughs b ON b.borough_id = s.borough_id WHERE t.complaint_group = 'Noise'
+  - SELECT COUNT(CASE WHEN b.borough_name = 'Queens' THEN 1 END) * 1.0 / MAX(CASE WHEN b.borough_name = 'Queens' THEN b.population_2020 END) AS a, COUNT(CASE WHEN b.borough_name = 'Brooklyn' THEN 1 END) * 1.0 / MAX(CASE WHEN b.borough_name = 'Brooklyn' THEN b.population_2020 END) AS b FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id JOIN boroughs b ON b.borough_id = s.borough_id WHERE t.complaint_group = 'Noise'

@@ -44,14 +44,28 @@ def strip_delimiters(text: str) -> str:
     return _DELIMITER_TAGS.sub("", text or "")
 
 
-def sanitize_history(history: Optional[Sequence[dict]], max_turns: int = 4, max_chars: int = 1500) -> List[str]:
+def without_table_changes(history: Optional[Sequence[dict]]) -> List[dict]:
+    """Turns about questions only. Requests to change a table are handled apart (app/table_changes.py); left in,
+    they make a model refuse the next plain question as if it were a change too."""
+    out: List[dict] = []
+    for message in list(history or []):
+        if message.get("role") == "assistant" and (message.get("metadata") or {}).get("table_change"):
+            if out and out[-1].get("role") == "user":
+                out.pop()
+            continue
+        out.append(message)
+    return out
+
+
+def sanitize_history(history: Optional[Sequence[dict]], max_turns: int = 4, max_chars: int = 1500,
+                     table_changes: bool = False) -> List[str]:
     """Keep only user turns and the validated SQL from assistant turns.
 
     Free-form assistant prose is excluded: it may echo injected text, and the
     model only needs what was asked and what was queried to resolve follow-ups.
     """
     lines: List[str] = []
-    for message in list(history or [])[-(max_turns * 2):]:
+    for message in (list(history or []) if table_changes else without_table_changes(history))[-(max_turns * 2):]:
         role = message.get("role")
         if role == "user":
             content = strip_delimiters(str(message.get("content") or ""))[:400]

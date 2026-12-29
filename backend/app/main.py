@@ -34,10 +34,11 @@ from .guardrails.input_guard import rate_limiter
 from .logging_config import log, setup_logging
 from .schemas import (ChatRequest, ChatResponse, ChartSpec, ClarifyRequest, ConversationHistory,
                       ExplainSqlRequest, FeedbackRequest, RenameConversationRequest, MutationPreviewRequest, MutationPreviewResponse,
-                      MutationConfirmRequest, MutationConfirmResponse)
-from . import telemetry
+                      MutationConfirmRequest, MutationConfirmResponse, TableChangeDecision)
+from . import data_refresh, telemetry
 from .ops_state import kill_switch_state, set_kill_switch
 from .trace import new_request_id
+from .user_tables_api import router as user_tables_router
 
 settings = get_settings()
 setup_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
@@ -48,6 +49,9 @@ def _warm_value_index() -> None:
         from .entity_resolution import warm_value_cache
         loaded = warm_value_cache(get_schema_snapshot())
         log.info("value index warmed for %d columns", loaded)
+        if get_settings().AGENT_LOOP != "off":
+            from . import value_index
+            value_index.load(get_schema_snapshot())
     except Exception:
         log.warning("value index warm-up skipped", exc_info=True)
 
@@ -83,13 +87,18 @@ async def lifespan(_app: FastAPI):
     if runtime.VALUE_INDEX_WARM_ON_STARTUP:
         warm = threading.Thread(target=_warm_value_index, name="value-index-warmup", daemon=True)
         warm.start()
+    stop_refresh = threading.Event()
+    if runtime.DATA_REFRESH_HOURS > 0:
+        threading.Thread(target=data_refresh.watch, args=(stop_refresh,), name="data-refresh-watch", daemon=True).start()
     log.info("Data Genie API started (pid %d, env %s)", os.getpid(), runtime.APP_ENV)
     yield
+    stop_refresh.set()
     if warm is not None:
         warm.join(timeout=1)
 
 
-app = FastAPI(title="Data Genie — Text-to-SQL", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="Data Genie — Text-to-SQL", version="1.3.0", lifespan=lifespan)
+app.include_router(user_tables_router)
 
 # ---- load shedding ------------------------------------------------------------
 _inflight_lock = threading.Lock()
@@ -283,7 +292,16 @@ def _to_response(cid: str, result: dict, assistant_message_id: Optional[str] = N
         checks=result.get("checks") or [],
         assumptions=result.get("assumptions") or [],
         confidence=result.get("confidence"),
+        table_change=result.get("table_change"),
+        investigation=_public_steps(result.get("investigation")),
     )
+
+
+def _public_steps(steps: Optional[list]) -> list:
+    """The loop's steps; the queries it tried are shown only where SQL previews are allowed."""
+    if get_settings().ALLOW_SQL_PREVIEW:
+        return steps or []
+    return [{k: v for k, v in step.items() if k != "sql"} for step in steps or []]
 
 
 def _public_consensus(consensus: Optional[dict]) -> Optional[dict]:
@@ -301,6 +319,8 @@ def _public_message(message: dict) -> dict:
     meta = {k: v for k, v in meta.items() if k != "sql"}
     if meta.get("consensus"):
         meta["consensus"] = _public_consensus(meta["consensus"])
+    if meta.get("investigation"):
+        meta["investigation"] = _public_steps(meta["investigation"])
     return {**message, "metadata": meta}
 
 
@@ -374,7 +394,7 @@ def domain_info():
     d = layer.domain
     return {"name": d.name, "subject": d.subject, "summary": d.summary,
             "example_questions": list(d.example_questions), "tables": len(layer.tables),
-            "as_of": layer.time.as_of or None}
+            "as_of": layer.time.as_of or None, "live": layer.time.live}
 
 
 def _provider(choice: Optional[str]) -> Optional[str]:
@@ -464,11 +484,13 @@ def confirm_mutation(req: MutationConfirmRequest, request: Request):
 def api_schema(request: Request):
     try:
         snap = get_schema_snapshot()
+        from .user_tables import described
         return {
             "tables": {t: {"columns": [c.name for c in info.columns],
                            "primary_keys": info.primary_keys,
                            "foreign_keys": info.foreign_keys,
-                           "row_count": info.row_count}
+                           "row_count": info.row_count,
+                           "created": described(t) is not None}
                        for t, info in snap.tables.items()},
             "join_edges": [{"from_table": a, "from_col": b, "to_table": c, "to_col": d}
                            for a, b, c, d in snap.join_edges],
@@ -476,6 +498,24 @@ def api_schema(request: Request):
     except Exception:
         log.exception("schema endpoint failed")
         raise _internal_error(request, "Schema introspection")
+
+
+@app.get("/api/data-refresh")
+def get_data_refresh(request: Request):
+    """When a live dataset was last synced, and whether a sync is running."""
+    try:
+        return data_refresh.status()
+    except Exception:
+        log.exception("refresh status failed")
+        raise _internal_error(request, "Reading the update status")
+
+
+@app.post("/api/admin/data-refresh", status_code=202)
+def post_data_refresh():
+    """Fetch the changes since the last sync now."""
+    if data_refresh.last_sync() is None:
+        raise HTTPException(409, "This dataset does not update from a live source.")
+    return {"started": data_refresh.start()}
 
 
 @app.get("/api/data-freshness")
@@ -571,6 +611,20 @@ def explain_sql_endpoint(req: ExplainSqlRequest, request: Request):
     finally:
         end_trace(trace.request_id)
     return {"explanation": text_out, "model": f"{provider or get_settings().LLM_PROVIDER}"}
+
+
+@app.post("/api/table-changes/{message_id}")
+def decide_table_change(message_id: str, req: TableChangeDecision, request: Request):
+    """The person's decision on a change proposed in the chat; only the conversation's owner can make it."""
+    from . import table_changes
+    try:
+        return table_changes.decide(message_id, req.decision, request.state.principal, _role(request))
+    except table_changes.Undecidable as exc:
+        raise HTTPException(409, str(exc))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc))
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
 
 
 @app.post("/api/feedback")
@@ -720,7 +774,7 @@ async def chat_stream(req: ChatRequest, request: Request):
             if event is None:
                 return
             kind, payload = event
-            if kind in ("status", "step", "plan", "result", "wait"):
+            if kind in ("status", "step", "plan", "result", "wait", "thought"):
                 yield send(kind, payload)
             elif kind == "sql":
                 if get_settings().ALLOW_SQL_PREVIEW:

@@ -106,11 +106,15 @@ def result_checks(columns: Sequence[str], rows: Sequence[Dict[str, Any]], top_n:
 # ---- assumptions -------------------------------------------------------------------------
 def assumptions(question: str, as_of: Optional[str] = None, plan: Optional[Dict[str, Any]] = None,
                 model=None, sql_filters: Sequence[str] = (), date_columns: Sequence[str] = (),
-                uses_fact: bool = True, value_filters: Sequence[Tuple[str, str]] = ()) -> List[str]:
+                uses_fact: bool = True, value_filters: Sequence[Tuple[str, str]] = (),
+                live: bool = False) -> List[str]:
     """Plain-words assumptions. ``sql_filters`` are filter texts read from the SQL (column = value)."""
     out: List[str] = []
     if as_of and _RELATIVE.search(question or ""):
         out.append(f"Dates are relative to {as_of}, the latest date in this data.")
+    elif live and _RELATIVE.search(question or ""):
+        from .timeutil import today
+        out.append(f"Dates are relative to today, {today().isoformat()}.")
     measures = (plan or {}).get("measures") or []
     if model is not None:
         for name in measures:
@@ -151,7 +155,9 @@ def _pinned(plan: Dict[str, Any], model) -> bool:
 
 # ---- confidence --------------------------------------------------------------------------
 def confidence(source: Optional[str], consensus: Optional[Dict[str, Any]], repaired: bool,
-               checks: Sequence[Dict[str, str]], empty: bool) -> Dict[str, Any]:
+               checks: Sequence[Dict[str, str]], empty: bool,
+               review: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """``review`` is set when the answering loop checked the rows against the question (app/agent.py)."""
     reasons: List[str] = []
     agree = (consensus or {}).get("agree")
     if source == "verified":
@@ -168,6 +174,14 @@ def confidence(source: Optional[str], consensus: Optional[Dict[str, Any]], repai
     elif agree is False:
         level = "low"
         reasons.append("Another reading of the question gives a different result.")
+    if review and review.get("cut_short"):
+        level = "low"
+        reasons.append("The model stopped responding before it could check this result against the question.")
+    elif review:
+        reasons.append("The rows were checked against each part of the question.")
+        if review.get("confirmed"):
+            level = "high"
+            reasons.append("Two separately written queries give the same result.")
     if repaired:
         level = "low" if level == "low" else "medium"
         reasons.append("The first query failed a check and was repaired.")

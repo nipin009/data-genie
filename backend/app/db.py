@@ -122,7 +122,9 @@ def readonly_session(engine: Optional[Engine] = None) -> Iterator[Any]:
                                   f"{int(settings.IDLE_IN_TRANSACTION_TIMEOUT_MS)}"))
                 # Both values are pattern-validated in Settings.
                 conn.execute(text(f"SET LOCAL work_mem = '{settings.WORK_MEM}'"))
-                conn.execute(text(f'SET LOCAL search_path = "{settings.ANALYTICS_SCHEMA}"'))
+                # The dataset first: a created table can never stand in for one of its tables.
+                conn.execute(text(f'SET LOCAL search_path = "{settings.ANALYTICS_SCHEMA}", '
+                                  f'"{settings.USER_TABLES_SCHEMA}"'))
                 # CURRENT_DATE must agree with the server-side resolution of
                 # "last month" etc.; the zone name is validated on load.
                 from .timeutil import business_timezone, validate_timezone

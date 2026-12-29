@@ -35,6 +35,14 @@ _value_cache: Dict[Tuple[str, str, str, int], List[str]] = {}
 def clear_entity_cache() -> None:
     """Clear safe value lookups after a seed, schema refresh, or mutation."""
     _value_cache.clear()
+    from . import value_index
+    value_index.clear()
+
+
+def forget_table(table: str) -> None:
+    """Reload one table's values after its rows changed."""
+    for key in [k for k in _value_cache if k[1] == table]:
+        _value_cache.pop(key, None)
 
 
 @dataclass
@@ -99,15 +107,20 @@ def _is_text_column(type_name: str) -> bool:
 
 
 def _candidate_columns(snapshot: SchemaSnapshot, selected: Sequence[str]) -> List[Tuple[str, str]]:
+    from .semantic_layer import get_layer
     candidates: List[Tuple[str, str]] = []
     for table_name in selected:
         table = snapshot.tables.get(table_name)
         if not table:
             continue
         catalog = metadata_for(table_name)
+        spec = get_layer().table(table_name)
+        unlinked = spec.unlinked if spec else frozenset()
         enum_columns = set((catalog.enums if catalog else {}).keys())
         for column in table.columns:
             name = column.name.lower()
+            if name in unlinked:
+                continue
             if name in SENSITIVE_COLUMNS or name in _DIRECT_IDENTIFIER_COLUMNS or name.endswith("_id"):
                 continue
             if _is_text_column(column.type) or column.name in enum_columns:

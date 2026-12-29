@@ -1,5 +1,7 @@
 import os
 
+import pytest
+
 from scripts.run_benchmark import compare_results
 
 
@@ -257,6 +259,7 @@ def test_golden_questions_are_not_semantic_layer_examples(monkeypatch):
         x, y = set(_content(skeleton(a))), set(_content(skeleton(b)))
         return len(x & y) / math.sqrt(len(x) * len(y)) if x and y else 0.0
     for golden, layer in (("benchmark/golden.yaml", "semantic/tpcds.yaml"),
+                          ("benchmark/golden_nyc.yaml", "semantic/nyc.yaml"),
                           ("benchmark/golden_demo.yaml", "semantic/default.yaml")):
         bank = layer.replace(".yaml", ".examples.yaml")  # verified examples added from feedback
         raw = (_yaml(layer).get("examples") or []) + ((_yaml(bank).get("examples") or []) if os.path.exists(bank) else [])
@@ -282,3 +285,45 @@ def test_golden_rows_record_answer_source_and_candidate_agreement(monkeypatch):
     assert s["answer_sources"] == {"compiled": 1, "generated": 1}
     assert s["candidates"]["agree"] == {"cases": 1, "correct": 1}
     assert s["candidates"]["disagree"] == {"cases": 1, "correct": 0}
+
+
+# ---- everyday-worded questions (benchmark/everyday_nyc.yaml) ----------------------------------------
+def _result(*rows, cols=("name", "n")):
+    return {"columns": list(cols), "rows": [dict(zip(cols, r)) for r in rows], "truncated": False}
+
+
+@pytest.mark.parametrize("rule, answer, reference, correct", [
+    ("top", _result(("Bronx", 9), ("Queens", 5)), _result(("Bronx",), cols=("b",)), True),
+    ("top", _result(("Queens", 5), ("Bronx", 9)), _result(("Bronx",), cols=("b",)), False),
+    # Two numbers to compare, side by side or one per row, rounded or not.
+    ("values", _result(("a", 73.53), ("b", 10)), _result((73.5292, 10)), True),
+    ("values", _result(("a", 74.9), ("b", 10)), _result((73.5292, 10)), False),
+    ("values", _result(*[(str(i), i) for i in range(100)]), _result((5,), cols=("n",)), False),
+    ("values", _result(), _result((5,), cols=("n",)), False),
+])
+def test_everyday_scoring_rules(rule, answer, reference, correct):
+    from scripts.golden import matches
+    assert matches({"match": rule}, answer, reference) is correct
+
+
+def test_everyday_questions_are_well_formed_and_kept_apart_from_the_layer():
+    questions = _yaml("benchmark/everyday_nyc.yaml")["questions"]
+    assert len(questions) == 40 and len({q["id"] for q in questions}) == 40
+    assert {q["split"] for q in questions} == {"dev", "heldout"}
+    layer = _yaml("semantic/nyc.yaml")
+    examples = {e["question"].lower() for e in layer.get("examples") or []}
+    for q in questions:
+        assert q["reference_sql"] and q.get("match", "rows") in ("rows", "top", "values"), q["id"]
+        assert q["question"].lower() not in examples
+
+
+def test_request_cap_ends_a_run_like_a_used_up_quota(monkeypatch):
+    from app import llm
+    from app.guardrails.errors import GuardrailError
+    from scripts.run_benchmark import cap_requests
+    monkeypatch.setattr(llm, "_CALLERS", {"gemini": lambda *a: "ok"})
+    used = cap_requests(2)
+    assert [llm._CALLERS["gemini"](), llm._CALLERS["gemini"]()] == ["ok", "ok"]
+    with pytest.raises(GuardrailError) as stopped:
+        llm._CALLERS["gemini"]()
+    assert stopped.value.code == "llm_quota_exhausted" and used["n"] == 2

@@ -49,6 +49,9 @@ class TableSpec:
     # column -> stored value -> phrases people use for it ("widowed" -> "W",
     # "Texas" -> "TX"). Used by live value linking; phrases are lower case.
     value_synonyms: Dict[str, Dict[str, Tuple[str, ...]]] = field(default_factory=dict)
+    # Text columns whose values are never linked from a question ("by street" must
+    # not become location_type = 'Street'); the model can still filter on them.
+    unlinked: FrozenSet[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -85,6 +88,8 @@ class TimeSpec:
     # Fixed "today" for a historical dataset (e.g. a benchmark whose sales end in
     # 2003): relative dates resolve from it and the model is told to use it.
     as_of: str = ""
+    # Data that keeps growing: "today" is the clock, and the model is told the date.
+    live: bool = False
 
 
 @dataclass
@@ -102,6 +107,11 @@ class SemanticLayer:
     rejected_examples: List[str] = field(default_factory=list)
     # Short dataset-specific SQL guidance passed to the model with the schema.
     guidance: Tuple[str, ...] = ()
+    # Phrases that sound personal but are public in this dataset ("zip code" of a
+    # city complaint), so the personal-data request check ignores them.
+    public_terms: Tuple[str, ...] = ()
+    # Everyday column names -> table.column they join to, for tables people create.
+    join_names: Dict[str, str] = field(default_factory=dict)
     # Enforced rules: when a question matches ``when``, the SQL must match
     # ``require`` (and must not match ``forbid``), else it goes back for repair
     # with ``message``. Guidance is advice to the model; checks are verified.
@@ -137,6 +147,11 @@ class SemanticLayer:
                          f"month, recent) from that date with literal values; never use CURRENT_DATE or NOW(). "
                          f"Only when the question names a period: with no period, use ALL the data and add no "
                          f"date filter.")
+        elif self.time.live:
+            from .timeutil import today
+            lines.append(f"- Today is {today().isoformat()} and the data is updated daily. Resolve relative dates "
+                         f"(yesterday, last month, this year) from today with literal date values; never use "
+                         f"CURRENT_DATE or NOW(). With no period named, use ALL the data and add no date filter.")
         lines.extend(f"- {g}" for g in self.guidance)
         return ("DATA NOTES:\n" + "\n".join(lines)) if lines else ""
 
@@ -290,9 +305,12 @@ def parse(raw: dict, digest: str = "") -> SemanticLayer:
                         f"tables.{name}.value_synonyms.{col}: {stored!r} is not one of the column's enums")
             value_synonyms[str(col)] = {str(stored): tuple(str(p).lower() for p in _tuple(phrases))
                                         for stored, phrases in mapping.items()}
+        unlinked = frozenset(_tuple(body.get("unlinked")))
+        if unlinked - set(columns):
+            raise SemanticLayerError(f"tables.{name}.unlinked: {sorted(unlinked - set(columns))} are not listed columns")
         tables[str(name)] = TableSpec(str(name), str(body.get("description") or ""),
                                       {str(k): str(v or "") for k, v in columns.items()},
-                                      enums, _tuple(body.get("synonyms")), value_synonyms)
+                                      enums, _tuple(body.get("synonyms")), value_synonyms, unlinked)
     metrics: List[MetricSpec] = []
     seen = set()
     for item in raw.get("metrics") or []:
@@ -319,7 +337,14 @@ def parse(raw: dict, digest: str = "") -> SemanticLayer:
         except ValueError as exc:
             raise SemanticLayerError(f"time.as_of must be a YYYY-MM-DD date, got {as_of!r}") from exc
     time = TimeSpec(str(time_raw.get("timezone") or "UTC"), str(default.get("table") or ""),
-                    str(default.get("column") or ""), as_of)
+                    str(default.get("column") or ""), as_of, bool(time_raw.get("live", False)))
+    if time.live and time.as_of:
+        raise SemanticLayerError("time.live and time.as_of cannot both be set")
+    join_names = {str(k): str(v) for k, v in (raw.get("join_names") or {}).items()}
+    for alias, target in join_names.items():
+        tname, _, column = target.partition(".")
+        if tname not in tables or column not in tables[tname].columns:
+            raise SemanticLayerError(f"join_names.{alias}: {target} is not a listed column")
     if time.default_table and time.default_table not in tables:
         raise SemanticLayerError(f"time.default.table {time.default_table} is not in the layer")
     if time.default_table and time.default_column not in tables[time.default_table].columns:
@@ -337,6 +362,7 @@ def parse(raw: dict, digest: str = "") -> SemanticLayer:
                               tuple(str(t).lower() for t in _tuple(e.get("tags"))))
                   for e in (raw.get("examples") or []) if e.get("question") and e.get("sql")],
         guidance=_tuple(raw.get("guidance")),
+        public_terms=tuple(t.lower() for t in _tuple(raw.get("public_terms"))), join_names=join_names,
         checks=_checks(raw.get("checks")),
         model=_model(raw.get("semantic_model"), tables),
     )

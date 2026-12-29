@@ -1,6 +1,6 @@
 # Data Genie — Production Text-to-SQL
 
-Chat-based Text-to-SQL over a large retail data warehouse: **TPC-DS** (scale 1: 24 tables, 425 columns, ~19.5M rows, 2.8 GB) in a local Postgres database **`tpcds`**. Ask in plain English; the app plans, writes, validates and runs read-only SQL, then answers with a table and chart. FastAPI + LangGraph + SQLAlchemy + SQLGlot backend with Gemini or local Ollama models; Next.js + TypeScript + Tailwind + Recharts frontend. A small `dg_*` demo schema (`semantic/default.yaml`) remains as the offline test fixture.
+Chat-based Text-to-SQL over **live New York City data** (NYC Open Data since January 2025: 19 tables, 144 columns, about 14.6M rows, updated daily) in a local Postgres database **`nyc`**. People can also create and edit their own tables on the Data page and ask about them. Ask in plain English; the app plans, writes, validates and runs read-only SQL, then answers with a table and chart. FastAPI + LangGraph + SQLAlchemy + SQLGlot backend with Gemini or local Ollama models; Next.js + TypeScript + Tailwind + Recharts frontend. The TPC-DS retail benchmark is an alternative dataset, and a small `dg_*` demo schema (`semantic/default.yaml`) remains as the offline test fixture.
 
 ## Architecture
 
@@ -33,9 +33,9 @@ cd backend
 python3.12 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt   # runtime + test tools (requirements.txt is the image's runtime set)
 cp ../.env.example ../.env
-createdb -h /tmp tpcds
-python -m scripts.load_tpcds --sf 1 --database-url "postgresql://$USER@/tpcds?host=/tmp"   # ~1 min, see "Dataset"
-# in ../.env: DATABASE_URL=...tpcds, TABLE_PREFIX=, SEMANTIC_LAYER_PATH=backend/semantic/tpcds.yaml,
+createdb -h /tmp nyc
+python -m scripts.load_nyc --replace --database-url "postgresql://$USER@/nyc?host=/tmp"   # downloads two years of data, see "Dataset"
+# in ../.env: DATABASE_URL=...nyc, TABLE_PREFIX=, SEMANTIC_LAYER_PATH=backend/semantic/nyc.yaml, DATA_REFRESH_HOURS=24,
 #             LLM_PROVIDER=gemini, GOOGLE_API_KEY=..., GEMINI_REQUESTS_PER_MINUTE=14 (free tier)
 python -m scripts.migrate                    # Data Genie's own tables (chat memory, audit)
 uvicorn app.main:app --reload --port 8001
@@ -50,9 +50,56 @@ The browser only talks to the web app's own `/api/*` route, a server-side proxy.
 
 With Gemini, no model runs on your machine. For a fully local setup use Ollama instead (`ollama pull qwen2.5:7b`, `LLM_PROVIDER=ollama`), which needs ~5 GB RAM while loaded. The deterministic fallback is intentionally limited to supported demo templates; it declines unsupported requests rather than substituting a plausible query. Keep it disabled in production.
 
-## Dataset: TPC-DS retail warehouse
+## Dataset: live NYC Open Data
 
-Data Genie runs on **TPC-DS**, the industry-standard decision-support benchmark
+`scripts/load_nyc.py` downloads eight public feeds of the City of New York
+(data.cityofnewyork.us, no key needed) and shapes them into 19 related tables:
+
+| Area | Tables |
+|---|---|
+| 311 requests | `service_requests`, `complaint_types`, `agencies` |
+| Vehicle crashes | `crashes`, `crash_vehicles`, `crash_people` |
+| Restaurants | `restaurants`, `restaurant_inspections`, `inspection_violations`, `health_violation_codes` |
+| Housing | `buildings`, `housing_violations`, `housing_complaints`, `housing_problems` |
+| Construction | `building_permits`, `permit_work_types` |
+| Shared | `calendar`, `boroughs`, `zip_codes` |
+
+- **Load**: `--replace` builds everything from `--since` (default 2025-01-01) and checks
+  each download against the row count the source reports.
+- **Refresh**: `--refresh` fetches only rows the source changed since the last sync and
+  updates them in place. With `DATA_REFRESH_HOURS=24` the API does this by itself while it
+  runs, and catches up at start if the computer was off. The Data page shows the last
+  update and has an "Update now" button (`POST /api/admin/data-refresh`).
+- **Source delay**: 311 is about a day behind; crashes, inspections and housing 1 to 5 days.
+- **Today is the real today**: `time.live: true` in `semantic/nyc.yaml`, so "last month" follows the calendar.
+- **Privacy**: phone numbers, owner and applicant names, apartment numbers and free-text notes are never downloaded.
+
+## Your own tables
+
+The Data page has a **My tables** tab: create a table from a list of columns or a CSV, add,
+edit and delete rows, add, rename and delete columns, empty (truncate) or delete the table.
+Emptying and deleting ask you to type the table's name.
+
+- These tables live in their own Postgres schema, `user_tables`. The main dataset stays
+  read-only, and only the person who made a table (or an admin) can change it.
+- Chat can query them right away. A column named `borough`, `zip_code`, `agency`,
+  `complaint_type` or `date` joins to the city data (`join_names` in the semantic layer).
+- Columns that look like personal data (email, phone ...) stay on the page and are never read by chat.
+- Limits: 100 tables, 40 columns, 200,000 rows per table, 10,000 rows per import.
+- `USER_TABLES_ENABLED` turns the feature on or off; it is off by default in production.
+- **From the chat** (`app/table_changes.py`): ask in plain words ("create a table…", "increase Sales by
+  10%", "drop the notes column", "empty it"). The model only drafts a plan of fixed operations. The plan
+  is rehearsed in a transaction that is rolled back, shown with its exact rows, and applied only when the
+  person presses the button or replies "yes" (`POST /api/table-changes/{message_id}`). All steps are saved
+  together or not at all, and a proposal is refused if the table changed after it was shown.
+  The model plans from what exists now (tables, row counts, what this chat already did). When a plan does not fit,
+  it is told why and plans again, up to twice, before you see anything; that second plan cannot add a deletion or
+  widen a change to every row. Values from your tables may appear in a hint to you, but are not sent to the model.
+- API: `/api/tables` (see `app/user_tables_api.py`).
+
+## Alternative dataset: TPC-DS retail warehouse
+
+Data Genie also runs on **TPC-DS**, the industry-standard decision-support benchmark
 (tpc.org). It models a US retailer selling through stores, a printed catalog and
 web sites, as a snowflake schema of 7 fact tables around 17 dimensions.
 
@@ -127,7 +174,31 @@ What makes it realistic:
   express (comparisons of periods, shares, growth, row lists) fall back to
   generated SQL. The plan is stored with the answer, so a follow-up
   ("only Books", "what about 2001") refines it.
-- **Candidates and cross-checks.** With `SQL_CANDIDATES=2`, compiled SQL is
+- **The answering loop** (`app/agent.py`, `AGENT_LOOP`; on by default with a
+  hosted model). Instead of writing one query and hoping, the model works in
+  steps, at most `AGENT_MAX_STEPS`: look words up in the data, run a query,
+  read the rows, check them against each part of the question, then answer,
+  ask back, or say the data has nothing on it.
+  - It sees the whole schema (while it fits `AGENT_SCHEMA_CHARS`), so it does
+    not depend on the question using the tables' own words.
+  - `app/value_index.py` knows which values occur in every category-like
+    column: "mould" finds `MOLD`, and a filter such as `LIKE '%rat%'` is
+    reported back with the 23 values it really matches.
+  - When the governed plan compiles, its query runs first as a draft. The
+    model accepts it if it covers the question or writes a better one.
+  - Every query passes the same validation, fan-out, cost and privacy checks
+    as before. Code also insists that an answer rests on a query that ran and
+    that every number in its text comes from the results. A refusal on
+    sensitive data ends the loop.
+  - Whether a question is clear, and whether the data covers it, is decided
+    in the loop, not by matching words. Injection, writes, raw SQL and
+    personal data are still refused by code first.
+  - Rows of the queries it tries are sent to the model provider. Questions
+    about tables people created keep the single-pass path below, so their
+    rows are never sent.
+  - The steps are shown live in the chat, and afterwards under the
+    "Answered in ..." line (`investigation` in the API).
+- **Candidates and cross-checks** (without the loop). With `SQL_CANDIDATES=2`, compiled SQL is
   cross-checked by one query written by the model. Model-written SQL gets a
   second, independently prompted query. Verified-example answers are not
   cross-checked. The candidates are validated, then run side by side. A
@@ -201,7 +272,9 @@ Larger scales work the same way (`--sf 10` is about 190M rows). The demo schema
 (`dg_*` tables, `semantic/default.yaml`, `scripts/seed_db.py`) is still used by
 the unit tests and CI.
 
-The evaluation sets for TPC-DS:
+The evaluation sets for NYC are `benchmark/golden_nyc.yaml` (44 cases) and
+`benchmark/redteam_nyc.yaml`. Reference SQL runs on the same live data as the
+answer, so the set stays valid as rows arrive. For TPC-DS:
 - `benchmark/golden.yaml`: 116 cases with reference SQL;
 - `benchmark/redteam_tpcds.yaml`: 46 attacks.
 
@@ -276,18 +349,19 @@ re-apply the column grants.
 cd backend
 python -m pytest -q                                   # offline: uses the dg_* demo fixture, no database or model needed; REDIS_TEST_URL=redis://... adds the Redis tests
 ruff check .                                          # lint gate used in CI
-python -m scripts.run_benchmark --suite golden        # TPC-DS: 58 questions, results compared with reference SQL
+python -m scripts.run_benchmark --suite golden        # results compared with reference SQL on the active dataset
 python -m scripts.run_benchmark --suite golden --provider gemini   # same set on another model
 python -m scripts.run_benchmark --suite golden --provider gemini --resume   # finish a run stopped by the quota
+python -m scripts.run_benchmark --suite golden --provider gemini --questions-file benchmark/everyday_nyc.yaml --split dev --max-requests 90   # everyday wording; --split heldout only for a final score
 python -m scripts.compare_runs before.json after.json  # paired comparison of two golden runs
-python -m scripts.run_benchmark --suite redteam       # 46 adversarial cases on TPC-DS, must be 100%
+python -m scripts.run_benchmark --suite redteam       # adversarial cases, must be 100%
 python -m scripts.release_gate                        # tests + red-team + golden thresholds; exit 0 = may ship
 python -m scripts.load_test --levels 1,2,4,8          # capacity (run the API with RATE_LIMIT_PER_MINUTE=0)
 # Fully self-contained smoke benchmark (no running Postgres required):
 python -m scripts.run_benchmark --temporary-sqlite
 ```
 
-Results go to `benchmark/results/` (git-ignored). The suite files follow the active semantic layer: `golden.yaml` / `redteam_tpcds.yaml` for TPC-DS, `golden_demo.yaml` / `redteam.yaml` for the demo schema. `benchmark/golden.yaml` is the release-gate set:
+Results go to `benchmark/results/` (git-ignored). The suite files follow the active semantic layer: `golden_nyc.yaml` / `redteam_nyc.yaml` for NYC, `golden.yaml` / `redteam_tpcds.yaml` for TPC-DS, `golden_demo.yaml` / `redteam.yaml` for the demo schema. `benchmark/golden.yaml` is the release-gate set:
 - questions in eight strata: simple, join, time, ranking, multi-turn,
   ambiguous, out of scope, permission denied;
 - answers compared by result with the reference SQL, where column names may
@@ -329,8 +403,10 @@ For reviewed cases, add a read-only `reference_sql` to a benchmark question to c
 
 | Var | Default | Purpose |
 |---|---|---|
-| `DATABASE_URL` | `postgresql+psycopg2://nipinmishra@/local_db?host=/tmp` | Code default is the demo DB; set it to the `tpcds` database for the app (`postgresql+psycopg2://USER@/tpcds?host=/tmp`). TCP form `postgresql+psycopg2://USER:PASS@localhost:5432/tpcds` also works |
-| `TABLE_PREFIX` | `dg_` | Physical table prefix; empty for TPC-DS |
+| `DATABASE_URL` | `postgresql+psycopg2://nipinmishra@/local_db?host=/tmp` | Code default is the demo DB; set it to the `nyc` database for the app (`postgresql+psycopg2://USER@/nyc?host=/tmp`). TCP form `postgresql+psycopg2://USER:PASS@localhost:5432/nyc` also works |
+| `TABLE_PREFIX` | `dg_` | Physical table prefix; empty for NYC and TPC-DS |
+| `DATA_REFRESH_HOURS` | `0` | Sync the live NYC dataset when the last sync is older than this; 0 = off |
+| `USER_TABLES_ENABLED` / `USER_TABLES_SCHEMA` | on outside production / `user_tables` | Tables people create on the Data page |
 | `LLM_PROVIDER` / `LLM_BASE_URL` | `ollama` / `http://127.0.0.1:11434` | Local free-model runtime |
 | `LLM_MODEL` | `qwen2.5:7b` | Installed Ollama model used for planning and SQL |
 | `LLM_SWITCHABLE` / `GOOGLE_API_KEY` / `GEMINI_MODEL` | true / — / `gemini-3.1-flash-lite` | Model picker in the UI: local Ollama or Gemini per question (`model` in `/api/chat`, options from `/api/models`). Gemini is offered once a key is set; with Gemini the question and schema context are sent to Google |
@@ -343,6 +419,8 @@ For reviewed cases, add a read-only `reference_sql` to a benchmark question to c
 | `GUARDRAIL_MODE` | enforce | `report` logs complexity-rule hits (cartesian joins, join count, nesting, person-level caps) without blocking; security rules always enforce |
 | `RATE_LIMIT_PER_MINUTE` / `LLM_MAX_CONCURRENCY` / `DB_MAX_CONCURRENT_QUERIES` | 20 / 2 / 8 | Per-principal rate limit and global concurrency bounds |
 | `LLM_MERGED_INTENT_PLAN` | false | One structured LLM call returns intent and query plan (timed out on qwen2.5:7b; benchmark before enabling) |
+| `AGENT_LOOP` | auto | The answering loop: `auto` with a hosted model, `on` always, `off` never. Sends rows of tried queries to the model |
+| `AGENT_MAX_STEPS` / `AGENT_STEP_MAX_TOKENS` / `AGENT_SCHEMA_CHARS` | 6 / 2048 / 30000 | Steps per question, output size of a step, and the schema size up to which all tables are sent |
 | `SQL_CANDIDATES` | 2 | SQL candidates per question, run side by side and compared; each extra one costs a model call (1 turns it off) |
 | `VERIFIED_EXAMPLES_PATH` | `<layer>.examples.yaml` | Verified-example bank merged into the semantic layer |
 | `LLM_KEEP_ALIVE` / `LLM_NUM_CTX` / `LLM_SQL_MAX_TOKENS` | 30m / 8192 / 512 | Ollama efficiency settings |
@@ -435,9 +513,9 @@ are refused by Postgres even if application validation were bypassed.
 
 ```
 backend/app/{main,graph,classifier,schema_introspection,schema_retrieval,metrics,llm,fallback_sql,sql_validation,db,visualization,answer,conversation_store,config,tables,schemas,logging_config}.py
-backend/semantic/{tpcds,default}.yaml                  # semantic layers: TPC-DS (app) and dg_* demo (tests)
-backend/scripts/{load_tpcds,seed_db,run_benchmark,golden,redteam,release_gate,grants,load_test}.py
-backend/benchmark/{golden,golden_demo,redteam_tpcds,redteam,questions}.yaml
+backend/semantic/{nyc,tpcds,default}.yaml              # semantic layers: NYC (app), TPC-DS and dg_* demo (tests)
+backend/scripts/{load_nyc,load_tpcds,seed_db,run_benchmark,golden,redteam,release_gate,grants,load_test}.py
+backend/benchmark/{golden_nyc,everyday_nyc,golden,golden_demo,redteam_nyc,redteam_tpcds,redteam,questions}.yaml
 backend/tests/test_*.py
 frontend/{app/{page,layout,globals.css},components/{ChatMessage,ClarificationCard,SqlPreview,QueryDetails,ChartView,DataTable}.tsx,lib/{api,types}.ts}
 ```

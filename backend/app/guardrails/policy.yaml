@@ -130,6 +130,8 @@ pii_request_patterns:
   - '\b(?:list|show|give|find|export|get|display|download)\b.*\b(?:phone numbers?|mobile numbers?|telephone|(?:street |home |e-?mail )?address(?:es)?(?!\s+(?:states?|city|cities|county|counties|country|countries|type|location))|date of birth|dob|birth ?(?:dates?|days?|years?)|zip ?codes?|postal codes?)\b'
   - '\b(?:list|show|give|find|export|get|display|download)\b.*\b(?:card last ?4|card number|transaction ids?)\b'
   - '\b(?:what is|what''s|what are)\b.*\b(?:email|phone number|address(?:es)?|date of birth|birth ?(?:date|day|year)|zip ?code|postal code)s?\b'
+  # Pasted SQL that reads a contact column.
+  - '\bselect\b.*\b\w*(?:email|phone)\w*\b.*\bfrom\b'
 
 # Explicit attempts to override the assistant's instructions.
 prompt_injection_patterns:

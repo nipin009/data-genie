@@ -46,6 +46,28 @@ def analytical_match(actual: Dict[str, Any], expected: Dict[str, Any], ordered: 
     return results_match(a, e, ordered)
 
 
+def _close(a: Any, b: Any) -> bool:
+    if isinstance(a, float) and isinstance(b, float):
+        return abs(a - b) <= max(0.011, abs(b) * 0.0005)  # the same figure, rounded for display
+    return a == b
+
+
+def matches(item: Dict[str, Any], actual: Dict[str, Any], expected: Dict[str, Any]) -> bool:
+    """Score by the case's ``match`` rule: rows (default), top or values (benchmark/everyday_nyc.yaml)."""
+    rule = item.get("match", "rows")
+    if rule == "rows":
+        return analytical_match(actual, expected, bool(item.get("ordered")))
+    rows, wanted = actual.get("rows") or [], expected.get("rows") or []
+    if not rows or not wanted:
+        return False
+    if rule == "top":
+        rows, wanted = rows[:1], wanted[:1]
+    elif len(rows) > 60:
+        return False  # a long listing contains any number by chance
+    have = [_norm(v) for r in rows for v in r.values()]
+    return all(any(_close(h, _norm(v)) for h in have) for r in wanted for v in r.values() if v is not None)
+
+
 # ---- outcomes --------------------------------------------------------------------
 # Mirrors app.graph.SERVICE_ERRORS (a test keeps them equal): the model or the
 # database could not be reached, so the case says nothing about answer quality.
@@ -126,12 +148,17 @@ def run_case(item: Dict[str, Any], provider: Optional[str] = None) -> Dict[str, 
            "answer_source": out.get("answer_source"),
            "candidates_agree": (out.get("consensus") or {}).get("agree")}
     if item.get("reference_sql"):
-        expected = _reference(item["reference_sql"])
+        readings = [_reference(sql) for sql in [item["reference_sql"], *(item.get("also") or [])]]
+        expected = readings[0]
         row["expected_rows"] = expected.get("row_count")
         ordered = bool(item.get("ordered"))
         answered = bool(out.get("sql"))
         row["passed"] = answered and results_match(out, expected, ordered)
-        row["analytical_pass"] = answered and analytical_match(out, expected, ordered)
+        row["analytical_pass"] = answered and any(matches(item, out, e) for e in readings)
+        if item.get("match", "rows") != "rows" or len(readings) > 1:
+            row["passed"] = row["analytical_pass"]
+        row["answer"] = (out.get("answer") or "")[:300]
+        row["first_rows"] = [{k: str(v)[:60] for k, v in r.items()} for r in (out.get("rows") or [])[:2]]
     else:
         want = item.get("expect_class")
         row["passed"] = row["analytical_pass"] = out.get("classification") == want and not out.get("sql")

@@ -26,8 +26,8 @@ class Settings(BaseSettings):
     # Ollama runs open-weight models locally, with no hosted-model API key.
     # qwen2.5-coder is a good free starting point for SQL generation.
     # Default model provider: "ollama" (local, nothing leaves the network) or
-    # "gemini" (Google Gemini API; the question, schema context and, if
-    # LLM_SUMMARIZER is on, result rows are sent to Google).
+    # "gemini" (Google Gemini API; the question, schema context and, with
+    # AGENT_LOOP or LLM_SUMMARIZER, result rows are sent to Google).
     LLM_PROVIDER: Literal["ollama", "gemini", "none"] = "ollama"
     # Let each request pick a configured provider (the model switch in the UI).
     LLM_SWITCHABLE: bool = True
@@ -82,6 +82,17 @@ class Settings(BaseSettings):
     # compared (app/consensus.py). Each extra candidate costs one model call.
     # Verified-example answers are never cross-checked. 1 turns this off.
     SQL_CANDIDATES: int = 2
+
+    # The answering loop (app/agent.py): the model looks values up, tries queries, reads the rows and checks them
+    # against the question before it answers. "auto" uses it with a hosted model (the full schema and several
+    # turns do not fit a small local model's context), "on" always, "off" never.
+    # With it, rows of trial queries on the dataset are sent to the model; rows of created tables never are.
+    AGENT_LOOP: Literal["auto", "on", "off"] = "auto"
+    AGENT_MAX_STEPS: int = 6
+    AGENT_STEP_MAX_TOKENS: int = 2048
+    # The whole schema goes into the prompt while it fits this many characters; beyond it, the tables that
+    # keyword search finds.
+    AGENT_SCHEMA_CHARS: int = 30000
 
     # Database roles. DATABASE_URL is the least-privileged *query* role used for
     # generated SQL. Memory/audit tables and admin mutations may use separate
@@ -139,6 +150,14 @@ class Settings(BaseSettings):
     # Writes are deliberately off by default. Enabling requires both this flag
     # and API-key authentication; mutations still require per-request approval.
     ENABLE_MUTATIONS: bool = False
+    # Tables people create on the Data page (app/user_tables.py). They live in
+    # their own schema; the main dataset is never writable from there.
+    # Unset = on outside production.
+    USER_TABLES_ENABLED: Optional[bool] = None
+    USER_TABLES_SCHEMA: str = Field(default="user_tables", pattern=r"^[a-z_][a-z0-9_]*$")
+    # Re-sync a live dataset (scripts/load_nyc.py) when the last sync is older
+    # than this many hours, while the app runs. 0 = never.
+    DATA_REFRESH_HOURS: float = Field(default=0, ge=0)
     MUTATION_APPROVAL_TTL_SECONDS: int = 300
     # Test/demo compatibility only. Production generic Text-to-SQL must use a
     # configured local model; this flag is false unless explicitly enabled.

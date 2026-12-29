@@ -94,7 +94,7 @@ def test_schema_requests_bypass_sql(client):
     full_schema = client.post("/api/chat", json={"message": "Give the schema of each table which you have"}).json()
     assert full_schema["classification"] == "schema_request"
     assert full_schema["sql"] is None
-    assert "dg_orders:" in full_schema["answer"] and "order_date" in full_schema["answer"]
+    assert "`dg_orders`" in full_schema["answer"] and "order_date" in full_schema["answer"]
 
     noncanonical = client.post(
         "/api/chat", json={"message": "which have moeny stats which table"}

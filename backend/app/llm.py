@@ -362,7 +362,12 @@ def _gemini_call(base_url: str, model: str, system: str, user: str, response_sch
         payload["generationConfig"] = config
     url, headers = f"{base_url}/models/{model}:generateContent", {"x-goog-api-key": _google_key(settings)}
     started = time.monotonic()
-    response = _http().post(url, json=payload, timeout=timeout, headers=headers)
+    try:
+        # Answers normally take a few seconds, but now and then a call hangs: give up on it early and ask once more.
+        response = _http().post(url, json=payload, timeout=timeout * 0.4, headers=headers)
+    except httpx.ReadTimeout:
+        log.warning("gemini call hung for %.0fs; asking once more", timeout * 0.4)
+        response = _http().post(url, json=payload, timeout=max(1.0, timeout - (time.monotonic() - started)), headers=headers)
     if response.status_code == 429:
         # Per-minute quota: wait out Google's suggested delay once, if it fits the
         # call's remaining time budget; otherwise fail fast (and trip the breaker).
@@ -502,9 +507,10 @@ def delimited(tag: str, text: str) -> str:
     return f"<{tag}>\n{strip_delimiters(text)}\n</{tag}>"
 
 
-def history_block(history: Optional[List[dict]]) -> str:
+def history_block(history: Optional[List[dict]], table_changes: bool = False) -> str:
     settings = get_settings()
-    lines = sanitize_history(history, settings.HISTORY_MAX_TURNS, settings.HISTORY_MAX_CHARS)
+    lines = sanitize_history(history, settings.HISTORY_MAX_TURNS, settings.HISTORY_MAX_CHARS,
+                             table_changes=table_changes)
     return "\n".join(lines) if lines else "(none)"
 
 

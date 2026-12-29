@@ -5,6 +5,8 @@ Nodes:
   classify -> (clarify | schema | assistant_info | offtrack | retrieve)
   retrieve -> generate -> validate -> (execute | repair x<=MAX_REPAIR_RETRIES -> validate | giveup)
   execute -> (END | repair | giveup)
+With the answering loop on (AGENT_LOOP), investigate (app/agent.py) takes the place of generate:
+  retrieve -> investigate -> (validate -> execute | clarify | offtrack | giveup)
 
 Guarantees:
 - SQL never runs until classification is in_scope (or a cached query passes
@@ -22,7 +24,7 @@ from langgraph.graph import END, StateGraph
 
 from . import cache
 from .answer import grounded_answer
-from .classifier import classify, _is_explicit_metadata_request
+from .classifier import WRITE_REASON, Classification, _deterministic_intent_guard, classify
 from .config import get_settings
 from .db import execute_readonly_sql, get_engine, sql_dialect
 from .entity_resolution import bind_planned_filters, resolve_entities, unknown_filter_values
@@ -47,7 +49,7 @@ from .semantic_validation import TOP_N_ERROR, validate_semantics
 from .sql_validation import ValidationResult, validate_sql
 from .trace import RequestTrace, current_trace, end_trace, start_trace, timed
 from .visualization import choose_chart
-from . import presentation
+from . import agent, presentation, schema_answers, table_changes, user_tables, value_index
 
 # Errors that a model rewrite cannot fix: stop instead of repairing.
 SERVICE_ERRORS = {"db_busy", "llm_busy", "llm_timeout", "llm_unavailable", "llm_quota_exhausted",
@@ -65,10 +67,10 @@ ESCALATION_PREFIXES = ("semantic", "execution", "cost")
 
 STAGES = {
     "cache_lookup": "checking_cache", "classify": "classifying", "retrieve": "planning",
-    "generate": "generating", "validate": "validating", "repair": "repairing",
+    "generate": "generating", "investigate": "investigating", "validate": "validating", "repair": "repairing",
     "execute": "executing", "clarify": "clarification_needed", "schema": "answering",
     "assistant_info": "answering", "offtrack": "answering", "giveup": "answering",
-    "unhandled": "answering", "no_data": "answering",
+    "unhandled": "answering", "no_data": "answering", "change_table": "answering",
 }
 
 
@@ -108,11 +110,22 @@ class AgentState(TypedDict, total=False):
     trusted_question: str
     compiled_sql: str
     governed_plan: Dict[str, Any]
+    schema_plan: Dict[str, Any]
+    table_change: Dict[str, Any]
     # Where the current SQL came from (verified | compiled | generated), other
     # candidates still to compare with it, and how the comparison came out.
     sql_source: str
     alternatives: List[Dict[str, Any]]
     consensus: Dict[str, Any]
+    # The answering loop: what it found, the query it chose with its rows, and how it got there.
+    investigated: bool
+    review: Dict[str, Any]
+    agent_result: Dict[str, Any]
+    agent_answer: str
+    agent_assumptions: List[str]
+    investigation: List[Dict[str, Any]]
+    value_hint: str
+    cached_answer: Dict[str, Any]
     # After execution: checks on the result, assumptions taken, overall confidence.
     checks: List[Dict[str, str]]
     assumptions: List[str]
@@ -133,6 +146,11 @@ def _approved_tables() -> Optional[set]:
     return {layer.physical(name) for name in layer.tables}
 
 
+def _fingerprint(engine, snap: SchemaSnapshot) -> Optional[str]:
+    base = catalog_fingerprint(engine, list(snap.tables))
+    return f"{base}:{user_tables.fingerprint()}" if base else None
+
+
 def get_schema_snapshot(engine=None) -> SchemaSnapshot:
     global _schema_cache, _schema_loaded_at, _schema_fingerprint
     settings = get_settings()
@@ -146,7 +164,7 @@ def get_schema_snapshot(engine=None) -> SchemaSnapshot:
         # Timer expired: re-reflect only if the catalog actually changed.
         from .semantic_layer import get_layer
         if (_schema_cache.version.endswith("-" + get_layer().digest)
-                and catalog_fingerprint(engine or get_engine(), list(_schema_cache.tables)) == _schema_fingerprint):
+                and _fingerprint(engine or get_engine(), _schema_cache) == _schema_fingerprint):
             _schema_loaded_at = time.monotonic()
             return _schema_cache
     if _schema_cache is None or stale:
@@ -167,13 +185,16 @@ def get_schema_snapshot(engine=None) -> SchemaSnapshot:
             snap.join_edges = [e for e in snap.join_edges if e[0] in snap.tables and e[2] in snap.tables]
         # Only tables and columns approved in the semantic layer stay visible.
         snap = apply_to_snapshot(snap, strict=settings.SEMANTIC_STRICT)
+        # Tables people created on the Data page join the dataset's.
+        from .semantic_layer import get_layer
+        user_tables.merge_into(snap, get_layer())
         if _schema_cache is not None and _schema_cache.version != snap.version:
             log.info("schema version changed %s -> %s; clearing caches", _schema_cache.version, snap.version)
             from .entity_resolution import clear_entity_cache
             clear_entity_cache()
             cache.clear_all_caches()
         _schema_cache, _schema_loaded_at = snap, time.monotonic()
-        _schema_fingerprint = catalog_fingerprint(eng, list(snap.tables))
+        _schema_fingerprint = _fingerprint(eng, snap)
     return _schema_cache
 
 
@@ -235,6 +256,36 @@ def _with_notes(context: str) -> str:
     return f"DATASET NOTES:\n{notes}\n\n{context}" if notes else context
 
 
+def _about_created_tables(question: str, history: Optional[List[Dict[str, Any]]]) -> bool:
+    """The question, or the answer it follows up on, concerns a table someone created."""
+    if user_tables.names_created_table(question):
+        return True
+    last = next((t for t in reversed(list(history or [])) if t.get("role") == "assistant"), {})
+    used = (last.get("metadata") or {}).get("selected_tables") or []
+    return any(user_tables.described(t) for t in used)
+
+
+def _use_agent(question: str, history: Optional[List[Dict[str, Any]]]) -> bool:
+    """Whether the answering loop handles this question (rows of created tables are never sent to the model)."""
+    mode = get_settings().AGENT_LOOP
+    if mode == "off" or (mode == "auto" and active_provider() != "gemini") or not has_llm_runtime():
+        return False
+    return not _about_created_tables(question, history)
+
+
+def _whole_schema(question: str, snap) -> str:
+    """Every dataset table, or the ones keyword search finds when the whole schema is too large to send."""
+    names = [t for t in snap.tables if not user_tables.described(t)]
+    whole = {"tables": {t: snap.tables[t] for t in names}, "selected": names,
+             "edges": [e for e in snap.join_edges if e[0] in names and e[2] in names]}
+    text = render_schema_context(whole)
+    limit = get_settings().AGENT_SCHEMA_CHARS
+    if limit <= 0 or len(text) <= limit:
+        return _with_notes(text)
+    found = retrieve_relevant_schema(question, snap, top_k=8)
+    return _with_notes(fit_schema_context(found, "", question, set(), limit))
+
+
 def _previous_model_plan(history: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
     """The last compiled governed plan in this conversation, with the question it answered."""
     turns = list(history or [])
@@ -255,6 +306,9 @@ def _model_context(layer) -> str:
             return []
         return list(spec.enums.get(column) or spec.value_synonyms.get(column, {}).keys())
     today = f"Today, for this data, is {layer.time.as_of}.\n" if layer.time.as_of else ""
+    if layer.time.live:
+        from .timeutil import today as business_today
+        today = f"Today is {business_today().isoformat()}.\n"
     return today + describe(layer.model, enum_values)
 
 
@@ -266,12 +320,12 @@ def _compile_governed(layer, model_plan, question: str, resolution, previous, sp
     ("Bookz") is caught before running, as for generated SQL.
     """
     from .query_spec import FilterSpec
-    from .semantic_model import NotCompilable, compile_plan, ungrounded
+    from .semantic_model import NotCompilable, compile_plan, complete_ranking, ungrounded
     if not model_plan.compilable:
         log.info("governed plan: not expressible, generating SQL")
         return {}
     reason = ungrounded(layer.model, model_plan, question, [f.value for f in resolution.filters],
-                        (previous or {}).get("plan"))
+                        (previous or {}).get("plan")) or complete_ranking(model_plan, question)
     if reason:
         log.info("governed plan rejected: %s", reason)
         _note("plan_ungrounded")
@@ -316,6 +370,28 @@ def _with_outer_limit(tree: exp.Expression, n: int, dialect: str) -> str:
     return tree.sql(dialect=dialect, comments=False)
 
 
+def _order_by_names(tree: exp.Expression, known: Dict[str, set], dialect: str) -> Optional[str]:
+    """``SELECT a - b AS change ... ORDER BY ABS(change)`` with the name written out, or None if nothing changed.
+
+    PostgreSQL accepts an output name in ORDER BY only on its own, not inside an expression; models often
+    write it there. A name that is also a table column keeps meaning the column.
+    """
+    columns = {c for names in known.values() for c in names}
+    tree, changed = tree.copy(), False
+    for select in tree.find_all(exp.Select):
+        named = {p.alias.lower(): p.this for p in select.expressions if isinstance(p, exp.Alias)}
+        for item in (select.args["order"].expressions if select.args.get("order") else []):
+            inside = item.this if isinstance(item, exp.Ordered) else item
+            if isinstance(inside, exp.Column):
+                continue
+            for column in list(inside.find_all(exp.Column)):
+                name = column.name.lower()
+                if not column.table and name in named and name not in columns:
+                    column.replace(exp.Paren(this=named[name].copy()))
+                    changed = True
+    return tree.sql(dialect=dialect, comments=False) if changed else None
+
+
 # ---- nodes ----
 def node_cache_lookup(state: AgentState) -> AgentState:
     """Serve a previously validated query for an identical request; re-validate it first."""
@@ -339,27 +415,80 @@ def node_cache_lookup(state: AgentState) -> AgentState:
             "selected_tables": entry["selected_tables"], "classification": "in_scope",
             "class_reason": entry.get("class_reason", "Served from validated query cache."),
             "validation_error": None, "error_code": None, "row_detail_capped": res.row_detail_capped,
-            "warnings": list(res.warnings), "governed_plan": entry.get("governed_plan")}
+            "warnings": list(res.warnings), "governed_plan": entry.get("governed_plan"),
+            "cached_answer": entry.get("answer") or {}}
+
+
+def _table_change(question: str, state: AgentState, snap, guard=None, asked_for: bool = False,
+                  maybe: bool = False) -> Optional[AgentState]:
+    """A proposal, question or outcome for a request to change the user's own tables; None for anything else."""
+    if guard is not None and guard.code in ("prompt_injection", "raw_sql_input") or not generation_enabled()[0]:
+        return None
+    trace = _trace()
+    try:
+        out = table_changes.respond(question, state.get("history"), snap,
+                                    trace.principal if trace else "local", state.get("role") or "local",
+                                    asked_for=asked_for or (guard is not None and guard.reason == WRITE_REASON), maybe=maybe)
+    except GuardrailError as e:
+        _note(e.code)
+        return {"classification": "unavailable", "class_reason": e.user_message, "missing": [],
+                "clarification_questions": [], "error_code": e.code}
+    except Exception:
+        log.exception("table change could not be prepared")
+        out = table_changes._reply("I couldn't work out that change, and nothing was changed. Please say which table, "
+                                   "and what to add, change or delete.", "need_info")
+    if out is not None:
+        log.info("classify %s -> %s (table change %s)", redact(question, 80), out["classification"],
+                 (out.get("table_change") or {}).get("status", "refused"))
+        out.update(missing=[], clarification_questions=[])
+    return out
+
+
+def node_table_change(state: AgentState) -> AgentState:
+    """The answer is ready: nothing here writes. An approved change was applied by ``table_changes.decide``."""
+    return {"done": True, "columns": [], "rows": [], "row_count": 0,
+            "chart": {"type": "none", "reason": "table change"}}
 
 
 def node_classify(state: AgentState) -> AgentState:
     snap = get_schema_snapshot()
     settings = get_settings()
     question = state["question"]
+    guard = _deterministic_intent_guard(question)
+    earlier = schema_answers.previous_turn(state.get("history"), snap)
+    # Words like "table" and "name" also open requests ("make me a table called friends"): unless every word
+    # is understood as a question about the structure, the model says which of the two it is.
+    maybe = (guard is not None and guard.label == "schema_request" and bool(getattr(snap, "tables", None))
+             and not schema_answers.read(question, snap, earlier)[1])
+    change = _table_change(question, state, snap, guard, maybe=maybe)
+    if change is not None:
+        return change
+    if schema_answers.continues(question, earlier, snap):
+        # "all" after "number of columns in each": on its own it would look unrelated.
+        log.info("classify %s -> schema_request (continues a structure question)", redact(question, 80))
+        return {"classification": "schema_request", "class_reason": "Continues the previous question about the tables.",
+                "missing": [], "clarification_questions": []}
+    if guard is None and schema_answers.asks_about_structure(question, snap):
+        return {"classification": "schema_request", "class_reason": "Request is for database schema metadata.",
+                "missing": [], "clarification_questions": []}
     schema_context = None
     governed = None
-    if settings.LLM_MERGED_INTENT_PLAN and has_llm_runtime():
-        retrieved = retrieve_relevant_schema(question, snap)
-        schema_context = _with_notes(fit_schema_context(retrieved, metrics_context(find_metrics(question), False),
-                                                        question, set(), settings.MAX_SCHEMA_CONTEXT_CHARS))
+    use_agent = _use_agent(question, state.get("history"))
+    if (settings.LLM_MERGED_INTENT_PLAN or use_agent) and has_llm_runtime():
+        if use_agent:
+            schema_context = _whole_schema(question, snap)
+        else:
+            retrieved = retrieve_relevant_schema(question, snap)
+            schema_context = _with_notes(fit_schema_context(retrieved, metrics_context(find_metrics(question), False),
+                                                            question, set(), settings.MAX_SCHEMA_CONTEXT_CHARS))
         layer = get_layer()
-        if layer.model is not None:
+        if layer.model is not None and not user_tables.asks_about_created(question):
             # One call classifies and returns the governed plan (saves the planning call).
             governed = {"model": layer.model, "context": _model_context(layer),
                         "previous": _previous_model_plan(state.get("history"))}
     try:
         c = classify(question, snap.table_names(), state.get("history"), schema_context=schema_context,
-                     vocab=schema_vocabulary(snap), governed=governed)
+                     vocab=schema_vocabulary(snap), governed=governed, investigates=use_agent)
     except GuardrailError as e:
         _note(e.code)
         # A model outage or overload is not a verdict on the question: answer
@@ -368,6 +497,15 @@ def node_classify(state: AgentState) -> AgentState:
         label = "unavailable" if e.code in SERVICE_ERRORS else "unsupported"
         return {"classification": label, "class_reason": e.user_message, "missing": [],
                 "clarification_questions": [], "error_code": e.code}
+    if c.label == "table_change":
+        change = _table_change(question, state, snap, asked_for=True)
+        if change is not None:
+            return change
+        c = Classification("unsupported", WRITE_REASON, [], [], 0.9)
+    if c.label in ("not_in_schema", "unsupported", "unrelated") and c.confidence < 0.95 and c.code in (None, "out_of_scope") \
+            and user_tables.asks_about_created(question):
+        # The model overlooked a table the user made; its name and column are in the live schema.
+        c = Classification("in_scope", "Asks about a table you created (model label corrected).", [], [], 0.8)
     log.info("classify %s -> %s (%s)", redact(question, 80), c.label, c.reason)
     out: AgentState = {"classification": c.label, "class_reason": c.reason, "missing": c.missing,
                        "clarification_questions": c.questions}
@@ -442,6 +580,8 @@ def node_retrieve(state: AgentState) -> AgentState:
         plan = (query_planning_type(model) if model is not None else StructuredQueryPlan).model_validate(state["plan"])
     elif trusted:
         log.info("planning skipped: verified example %r", trusted[0].question)
+    elif _use_agent(question, state.get("history")):
+        log.info("planning skipped: the answering loop plans for itself")
     elif model is None and spec_is_complete(build_query_spec(question)) and _example_overlap(question) >= 2:
         log.info("planning skipped: deterministic spec is complete")
     else:
@@ -481,7 +621,8 @@ def node_retrieve(state: AgentState) -> AgentState:
     out: AgentState = {"schema_context": ctx, "selected_tables": retrieved["selected"], "query_spec": spec.as_dict()}
     if trusted:
         out["trusted_sql"], out["trusted_question"] = trusted[1], trusted[0].question
-    elif model is not None and getattr(plan, "model", None) is not None:
+    elif model is not None and getattr(plan, "model", None) is not None and not user_tables.names_created_table(question):
+        # The governed measures only cover the dataset, never a table someone created.
         out.update(_compile_governed(layer, plan.model, question, resolution, previous, spec, snap))
     gap = _date_coverage_gap(spec)
     if gap:
@@ -496,6 +637,9 @@ def node_retrieve(state: AgentState) -> AgentState:
                    f"a query that would just return 0. Did you mean one of: {', '.join(suggestions)}? "
                    f"If you didn't mean to filter by {label}, ask again without it.")
             _note("unknown_value")
+            if not trusted and _use_agent(question, state.get("history")):
+                # The loop can look the word up itself: it may be stored under another name or in another column.
+                out["value_hint"], gap = f"'{item.value}' is not a {label} in {item.table}.", None
     if gap:
         out["coverage_note"] = gap
     return out
@@ -602,72 +746,123 @@ def node_no_data(state: AgentState) -> AgentState:
 
 
 def route_after_retrieve(state: AgentState) -> str:
-    return "no_data" if state.get("coverage_note") else "generate"
+    if state.get("coverage_note"):
+        return "no_data"
+    if not state.get("trusted_sql") and _use_agent(state["question"], state.get("history")):
+        return "investigate"
+    return "generate"
+
+
+def _agent_hints(state: AgentState, snap) -> str:
+    """Facts found by code for this question: today's date, periods, values its words match, similar examples."""
+    from .timeutil import today as business_today
+    layer = get_layer()
+    lines = [f"Today is {business_today().isoformat()}." if layer.time.live
+             else f"Today, for this data, is {layer.time.as_of or business_today().isoformat()}."]
+    spec = _spec_from_state(state.get("query_spec"))
+    for f in spec.filters if spec else []:
+        period = _resolved_range(f)
+        if period and period[2] and period[3]:
+            lines.append(f"The period in the question is {period[2].isoformat()} up to, not including, "
+                         f"{period[3].isoformat()}.")
+            break
+    if state.get("value_hint"):
+        lines.append(state["value_hint"])
+    values = value_index.for_question(state["question"], snap)
+    if values:
+        lines.append(f"Words of the question that occur in the data (they may or may not be what is meant):\n"
+                     f"<values>\n{values}\n</values>")
+    formulas = metrics_context(find_metrics(state["question"]), False)
+    return "\n".join(x for x in lines + [formulas, examples_context(state["question"])] if x)
+
+
+def _agent_history(state: AgentState) -> str:
+    """Earlier questions and queries, with a question the assistant asked last (the reply may answer it)."""
+    lines = _history_lines(state)
+    last = next((t for t in reversed(state.get("history") or []) if t.get("role") == "assistant"), {})
+    asked = (last.get("metadata") or {}).get("clarification_questions") or []
+    if asked:
+        lines.append(f"assistant asked: {' '.join(str(q) for q in asked)[:400]}")
+    return "\n".join(lines) or "(none)"
+
+
+def node_investigate(state: AgentState) -> AgentState:
+    """Let the model look, try, check and answer (app/agent.py); every query passes the usual guardrails."""
+    from .consensus import read_sql
+    snap = get_schema_snapshot()
+    free = {**state, "investigated": True}
+
+    def run(sql: str, number: int) -> agent.Tried:
+        checked = _check(sql, free)
+        if checked.get("validation_error"):
+            return agent.Tried(number, sql, code=checked["error_code"], error=checked["validation_error"])
+        tried = agent.Tried(number, checked["sql"], warnings=list(checked.get("warnings") or []))
+        result, error = _run_sql(checked["sql"], free)
+        if error:
+            tried.code, tried.error = error["error_code"], error["validation_error"]
+            return tried
+        restricted = restricted_result_columns(result["columns"])
+        if restricted:
+            tried.code, tried.error = "sensitive_output", f"Restricted columns: {', '.join(restricted)}"
+            return tried
+        rows, _ = suppress_small_cells(result["columns"], list(result["rows"]),
+                                       get_policy().limit("small_cell_min_count", 0))
+        tried.result = {**result, "rows": rows}
+        try:
+            import sqlglot
+            tried.notes = value_index.filter_notes(sqlglot.parse_one(tried.sql, read=sql_dialect()), snap)
+        except Exception as exc:  # a hint must never cost the query
+            log.warning("filter notes failed: %s", type(exc).__name__)
+        return tried
+
+    draft = state.get("compiled_sql") or ""
+    try:
+        found = agent.investigate(state["question"], _whole_schema(state["question"], snap), run,
+                                  lambda word: value_index.describe(word, snap), history=_agent_history(state),
+                                  draft_sql=draft, hints=_agent_hints(state, snap),
+                                  dialect="SQLite" if sql_dialect() == "sqlite" else "PostgreSQL")
+    except GuardrailError as e:
+        _note(e.code)
+        return {"sql": "", "validation_error": e.detail, "error_code": e.code, "fatal": True}
+    base: AgentState = {"investigated": True, "investigation": found.steps, "retry_count": 0, "alternatives": []}
+    if found.kind == "ask":
+        options = [f"Options: {'; '.join(found.options)}"] if found.options else []
+        return {**base, "classification": "ambiguous", "sql": "",
+                "class_reason": "The question can be read in ways that give different answers.",
+                "clarification_questions": [" ".join([found.question] + options)]}
+    if found.kind == "not_in_data":
+        return {**base, "classification": "not_in_schema", "sql": "",
+                "class_reason": found.detail or "The tables hold nothing that measures this."}
+    if found.kind == "failed" or found.query is None:
+        _note(found.code or "empty_sql")
+        return {**base, "sql": "", "validation_error": found.detail, "error_code": found.code or "empty_sql",
+                "fatal": True}
+    query = found.query
+    compiled = query.source == "compiled"
+    reading = read_sql(query.sql, sql_dialect())
+    return {**base, "sql": query.sql, "sql_source": "compiled" if compiled else "generated",
+            "warnings": query.warnings, "agent_result": {"sql": query.sql, "result": query.result},
+            "agent_answer": found.answer, "agent_assumptions": found.assumptions,
+            "review": {"confirmed": found.confirmed, "cut_short": found.cut_short, "queries": len(found.tried)},
+            # The plan describes the draft only: another query is described by its own result.
+            "query_spec": state.get("query_spec") if compiled else {},
+            "governed_plan": state.get("governed_plan") if compiled else None,
+            "selected_tables": sorted(reading.tables) if reading and reading.tables else state.get("selected_tables")}
+
+
+def route_after_investigate(state: AgentState) -> str:
+    if state.get("fatal"):
+        return "giveup"
+    return {"ambiguous": "clarify", "not_in_schema": "offtrack"}.get(state.get("classification") or "", "validate")
 
 
 def node_schema_answer(state: AgentState) -> AgentState:
-    """Serve relevant live schema metadata without generating or executing SQL."""
-    snap = get_schema_snapshot()
-    retrieved = retrieve_relevant_schema(state["question"], snap, top_k=6)
-    q = state["question"].lower()
-    names = sorted(snap.table_names())
-    prefix = get_settings().TABLE_PREFIX or ""
-
-    # Follow the requested information depth.  Schema enumeration is common
-    # in chat, and returning every column for "names only" overwhelms the
-    # answer and makes the follow-up appear ignored.
-    wants_names_only = "only" in q and ("table" in q or "names" in q)
-    # "What tables do you have?" / "list all tables" asks for the full list,
-    # not the subset that keyword retrieval considers relevant.
-    wants_table_list = bool(re.search(
-        r"\b(?:what|which|list|show|give|name|all|available)\b.*\btables?\b|\btables?\b.*\b(?:available|exist|have)\b", q
-    )) and not any(word in q for word in ("column", "field", "relationship", "foreign key", "schema"))
-    wants_count = "how many table" in q or "number of table" in q
-    wants_relationships = any(word in q for word in ("relationship", "foreign key", "join graph", "connect"))
-    wants_columns = "column" in q or "field" in q
-    wants_full_schema = "schema" in q and any(word in q for word in ("each", "every", "all", "full"))
-
-    if wants_names_only:
-        answer = "\n".join(names)
-        selected = names
-    elif wants_count:
-        answer = f"There are {len(names)} tables in the connected database."
-        selected = names
-    elif wants_table_list and not (re.search(r"\bwhich\s+tables?\b", q) and not re.search(r"\b(?:available|exist|do you have)\b", q)):
-        answer = (f"There are {len(names)} tables available:\n" + "\n".join(f"- {n}" for n in names) +
-                  "\n\nAsk \"columns in <table>\" to see a table's columns, or open the Tables panel.")
-        selected = names
-    elif wants_relationships:
-        relevant = [edge for edge in snap.join_edges
-                    if any(token in q for token in (edge[0].lower(), edge[2].lower(),
-                                                      edge[0].removeprefix(prefix).lower(), edge[2].removeprefix(prefix).lower()))]
-        edges = relevant or snap.join_edges
-        answer = ("TABLE RELATIONSHIPS:\n" + "\n".join(f"- {a}.{b} → {c}.{d}" for a, b, c, d in edges)
-                  if edges else "I found no foreign-key relationships.")
-        selected = sorted({table for edge in edges for table in (edge[0], edge[2])})
-    elif wants_columns:
-        target = next((name for name in names if name.lower() in q), None)
-        if not target:
-            target = next((name for name in names if name.removeprefix(prefix).lower() in q), None)
-        if target:
-            answer = f"Columns in {target}: " + ", ".join(c.name for c in snap.tables[target].columns)
-            selected = [target]
-        else:
-            answer = "Which table would you like columns for? Available tables: " + ", ".join(names)
-            selected = names
-    elif wants_full_schema:
-        sections = [f"{name}: " + ", ".join(c.name for c in snap.tables[name].columns) for name in names]
-        answer = "Schema for each available table:\n" + "\n".join(sections)
-        selected = names
-    elif _is_explicit_metadata_request(q) and ("table" in q or "tables" in q):
-        answer = ("Relevant tables: " + ", ".join(retrieved["selected"]) + "\n\n" +
-                  render_schema_context(retrieved))
-        selected = retrieved["selected"]
-    else:
-        answer = "Available tables: " + ", ".join(names)
-        selected = names
-    return {"answer": answer, "done": True, "columns": [], "rows": [], "row_count": 0,
-            "selected_tables": selected, "chart": {"type": "none", "reason": "schema metadata request"}}
+    """Answer a question about the database's structure from the live schema; no SQL is written or run."""
+    out = schema_answers.answer(state["question"], state.get("history"), get_schema_snapshot(),
+                                use_model=has_llm_runtime() and generation_enabled()[0])
+    return {"answer": out["answer"], "done": True, "columns": [], "rows": [], "row_count": 0,
+            "selected_tables": out["tables"], "schema_plan": out["plan"],
+            "chart": {"type": "none", "reason": "schema metadata request"}}
 
 
 def _domain_text() -> Tuple[str, str, str, List[str]]:
@@ -835,7 +1030,11 @@ def _check(sql: str, state: AgentState) -> AgentState:
         _note(res.code)
         return {"validation_error": res.error, "error_code": res.code}
     sql = res.fixed_sql or sql
-    spec = _spec_from_state(state.get("query_spec"))
+    if sql_dialect() == "postgres" and res.ast is not None:
+        sql = _order_by_names(res.ast, _known_tables(get_schema_snapshot()), "postgres") or sql
+    # The answering loop checks the result against the question itself; the requirements parsed from the wording
+    # are guesses there, and would reject a query that found the right value under another name.
+    spec = None if state.get("investigated") else _spec_from_state(state.get("query_spec"))
     if spec and res.row_detail_capped and spec.top_n and spec.top_n > (res.effective_limit or 0):
         spec.top_n = None  # the person-level cap intentionally overrides a larger Top-N
     semantic_error = validate_semantics(sql, spec, res.ast)
@@ -854,7 +1053,10 @@ def _check(sql: str, state: AgentState) -> AgentState:
             _note(f"layer_check:{c.name}")
         return {"validation_error": "Dataset rule not followed: " + " ".join(c.message for c in broken),
                 "error_code": "semantic_requirement"}
-    fanout = check_fanout(res.ast, get_schema_snapshot().join_edges)
+    model = get_layer().model
+    calendars = {get_layer().physical(f.roles["date"].table) for f in model.facts.values()
+                 if "date" in f.roles} if model is not None else set()
+    fanout = check_fanout(res.ast, get_schema_snapshot().join_edges, calendars)
     if fanout:
         _note("fanout_aggregate")
         return {"validation_error": f"Semantic validation failed: {fanout}", "error_code": "semantic_fanout"}
@@ -912,6 +1114,10 @@ def _run_candidates(state: AgentState) -> Tuple[Dict[str, Any], List[Any], Optio
 
     first = Candidate(state["sql"], state.get("sql_source") or "generated", warnings=list(state.get("warnings") or []))
     candidates = [first]
+    known = state.get("agent_result") or {}
+    if known.get("sql") == first.sql and not state.get("retry_count"):
+        first.result = known["result"]  # the loop ran it a moment ago
+        return {}, candidates, None
     for alt in ([] if state.get("cached") or state.get("retry_count") else state.get("alternatives") or []):
         checked = _check(alt["sql"], state)
         if checked.get("validation_error"):
@@ -959,6 +1165,11 @@ def _run_candidates(state: AgentState) -> Tuple[Dict[str, Any], List[Any], Optio
     return updates, candidates, None
 
 
+def _rows_mark(rows: List[Dict[str, Any]]) -> str:
+    import hashlib
+    return hashlib.sha256(repr([list(r.values()) for r in rows]).encode()).hexdigest()
+
+
 def node_execute(state: AgentState) -> AgentState:
     updates, candidates, error = _run_candidates(state)
     if error:
@@ -983,6 +1194,10 @@ def node_execute(state: AgentState) -> AgentState:
     empty = is_empty(rows)
     if empty:
         answer = grounded_answer(state["question"], out["columns"], rows, chart)
+    elif state.get("agent_answer") and not state.get("retry_count"):
+        answer = state["agent_answer"]
+    elif (state.get("cached_answer") or {}).get("rows") == _rows_mark(rows):
+        answer = state["cached_answer"]["text"]  # the same rows as when it was written, so still true
     else:
         answer = summarize_with_llm(state["question"], out["columns"], rows, chart)
     spec = _spec_from_state(state.get("query_spec"))
@@ -998,15 +1213,19 @@ def node_execute(state: AgentState) -> AgentState:
                                                  "class_reason": state.get("class_reason"),
                                                  # Kept so a follow-up to a cached answer can refine its plan.
                                                  "governed_plan": state.get("governed_plan")
-                                                 if _source(state) == "compiled" else None})
+                                                 if _source(state) == "compiled" else None,
+                                                 "answer": {"text": state["agent_answer"], "rows": _rows_mark(rows)}
+                                                 if state.get("agent_answer") else None})
     from .answer_checks import confidence
     source = "cached" if state.get("cached") else _source(state)
     return {**updates, "columns": out["columns"], "rows": rows, "row_count": len(rows),
             "truncated": out["truncated"] or bool(state.get("row_detail_capped") and out["truncated"]),
             "chart": chart, "answer": answer, "warnings": warnings, "done": True,
             "validation_error": None, "error_code": None,
-            "checks": checks, "assumptions": _assumptions(state, sql),
-            "confidence": confidence(source, state.get("consensus"), bool(state.get("retry_count")), checks, empty)}
+            "checks": checks,
+            "assumptions": list(dict.fromkeys((state.get("agent_assumptions") or []) + _assumptions(state, sql))),
+            "confidence": confidence(source, state.get("consensus"), bool(state.get("retry_count")), checks, empty,
+                                     state.get("review"))}
 
 
 def _dimension_names() -> Dict[str, str]:
@@ -1058,7 +1277,7 @@ def _assumptions(state: AgentState, sql: str) -> List[str]:
                 label = f.get("dimension", "").replace("_", " ")
                 values += [(label, str(v)) for v in f.get("values") or [] if (label, str(v)) not in values]
         out = assumptions(state.get("question", ""), layer.time.as_of or None, plan, model, filters, date_columns,
-                          uses_fact, values)
+                          uses_fact, values, live=layer.time.live)
         return list(dict.fromkeys(out))
     except Exception as exc:
         log.warning("assumptions failed: %s", exc)
@@ -1141,6 +1360,8 @@ def node_offtrack(state: AgentState) -> AgentState:
     snap = get_schema_snapshot()
     domains = ", ".join(data_domains(snap.table_names(), get_settings().TABLE_PREFIX or "", limit=24))
     examples = _examples_sentence(_domain_text()[3])
+    # The model's own reason says what is missing; the fixed ones add nothing.
+    why = f"\n\n**Why:** {reason}" if reason and state.get("error_code") is None else ""
     if label == "unrelated":
         _note("out_of_scope")
         answer = ("That's outside what I can help with. I only answer questions about the connected business "
@@ -1149,7 +1370,7 @@ def node_offtrack(state: AgentState) -> AgentState:
     elif label == "not_in_schema":
         _note("not_in_schema")
         answer = ("That's a data question, but the connected database doesn't contain the information needed "
-                  f"to answer it, so I won't guess.\n\nAvailable data: {domains}.")
+                  f"to answer it, so I won't guess.{why}\n\nAvailable data: {domains}.")
     else:
         answer = (f"I can't run that as a read-only analytics query. {reason} "
                   "I can answer read-only questions about the connected data (totals, trends, comparisons, top-N).")
@@ -1194,6 +1415,8 @@ def node_disabled(state: AgentState) -> AgentState:
 
 def route_after_classify(state: AgentState) -> str:
     label = state.get("classification")
+    if state.get("answer") and label in ("table_change", "unsupported"):
+        return "change_table"
     if label in ("in_scope", "ambiguous") and not generation_enabled()[0]:
         return "disabled"
     if label == "in_scope":
@@ -1253,7 +1476,8 @@ def build_graph():
         "schema": node_schema_answer, "assistant_info": node_assistant_info, "generate": node_generate,
         "unhandled": node_unhandled_fallback, "validate": node_validate, "execute": node_execute,
         "repair": node_repair, "clarify": node_clarify, "offtrack": node_offtrack, "giveup": node_giveup,
-        "no_data": node_no_data, "disabled": node_disabled,
+        "no_data": node_no_data, "disabled": node_disabled, "investigate": node_investigate,
+        "change_table": node_table_change,
     }
     for name, fn in nodes.items():
         g.add_node(name, _timed(name, fn))
@@ -1262,8 +1486,11 @@ def build_graph():
     g.add_conditional_edges("classify", route_after_classify,
                             {"retrieve": "retrieve", "schema": "schema", "assistant_info": "assistant_info",
                              "clarify": "clarify", "offtrack": "offtrack", "disabled": "disabled",
-                             "giveup": "giveup"})
-    g.add_conditional_edges("retrieve", route_after_retrieve, {"generate": "generate", "no_data": "no_data"})
+                             "giveup": "giveup", "change_table": "change_table"})
+    g.add_conditional_edges("retrieve", route_after_retrieve,
+                            {"generate": "generate", "no_data": "no_data", "investigate": "investigate"})
+    g.add_conditional_edges("investigate", route_after_investigate,
+                            {"validate": "validate", "clarify": "clarify", "offtrack": "offtrack", "giveup": "giveup"})
     g.add_conditional_edges("generate", route_after_generate,
                             {"validate": "validate", "unhandled": "unhandled", "giveup": "giveup"})
     g.add_conditional_edges("validate", route_after_validate,
@@ -1272,7 +1499,8 @@ def build_graph():
     # Execution failures carry validation_error and get the same bounded repair path.
     g.add_conditional_edges("execute", route_after_execute,
                             {"execute": END, "repair": "repair", "giveup": "giveup"})
-    for terminal in ("schema", "assistant_info", "clarify", "offtrack", "giveup", "unhandled", "no_data", "disabled"):
+    for terminal in ("schema", "assistant_info", "clarify", "offtrack", "giveup", "unhandled", "no_data", "disabled",
+                     "change_table"):
         g.add_edge(terminal, END)
     return g.compile()
 
@@ -1325,9 +1553,15 @@ def _result(out: Dict[str, Any], trace: RequestTrace) -> Dict[str, Any]:
         "answer_source": ("cached" if out.get("cached") else source) if source else None,
         # The governed plan behind compiled SQL; a follow-up question refines it.
         "governed_plan": out.get("governed_plan") if source == "compiled" or out.get("cached") else None,
+        # How a structure question was read; a short reply ("and for crashes?") continues it.
+        "schema_plan": out.get("schema_plan"),
+        # A proposed change to the user's own table and its state (app/table_changes.py).
+        "table_change": out.get("table_change"),
         "verified_example": out.get("trusted_question") if source == "verified" and not out.get("cached") else None,
         # Several SQL candidates: how many ran, whether they agreed, the other reading if not.
         "consensus": out.get("consensus"),
+        # The answering loop's steps: what it looked up and which queries it tried.
+        "investigation": out.get("investigation") or [],
         "checks": out.get("checks") or [],
         "assumptions": out.get("assumptions") or [],
         "confidence": out.get("confidence"),

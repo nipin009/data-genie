@@ -25,6 +25,7 @@ def score_tables(question: str, snapshot: SchemaSnapshot) -> List[Tuple[str, flo
     metrics = find_metrics(question)
     metric_tables = {t for m in metrics for t in m.tables}
     from .semantic_layer import get_layer
+    from .user_tables import name_overlap
     layer = get_layer()
     ql = question.lower()
     scored: List[Tuple[str, float]] = []
@@ -43,6 +44,8 @@ def score_tables(question: str, snapshot: SchemaSnapshot) -> List[Tuple[str, flo
         spec = layer.table(tname)
         if spec is not None:
             bonus += 1.5 * sum(1 for syn in spec.synonyms if syn and re.search(rf"\b{re.escape(syn.lower())}", ql))
+        else:
+            bonus += name_overlap(question, tname)  # a table created by a user
         scored.append((tname, overlap + min(col_overlap, 8.0) + bonus))
     scored.sort(key=lambda x: x[1], reverse=True)
     return scored

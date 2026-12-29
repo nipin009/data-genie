@@ -105,6 +105,7 @@ services:
       API_KEYS: ${FRONTEND_SERVICE_KEY:?set FRONTEND_SERVICE_KEY}:analyst
       AUTO_MIGRATE: "false"
       # Dataset: tpcds (default; TPC-DS retail warehouse, no table prefix) or
+      # nyc (live NYC Open Data; sync daily from cron with the seed image: scripts.load_nyc --refresh) or
       # default (the small dg_* demo schema: set DATASET=default DATASET_TABLE_PREFIX=dg_).
       SEMANTIC_LAYER_PATH: /code/semantic/${DATASET:-tpcds}.yaml
       TABLE_PREFIX: ${DATASET_TABLE_PREFIX-}
@@ -147,7 +148,7 @@ services:
       TPCDS_SCALE: ${TPCDS_SCALE:-1}
     # Loads the dataset (TPC-DS scale 1: ~19.5M rows, ~2.8 GB, a few minutes; or the
     # dg_* demo data), then re-applies column grants, which re-creating tables drops.
-    command: ["sh", "-c", "if [ \"$${SEMANTIC_LAYER_PATH##*/}\" = tpcds.yaml ]; then python -m scripts.load_tpcds --replace --sf \"$$TPCDS_SCALE\" --database-url \"$$DATABASE_URL\"; else python -m scripts.seed_db; fi && python -m scripts.grants --apply --database-url \"$$DATABASE_URL\""]
+    command: ["sh", "-c", "if [ \"$${SEMANTIC_LAYER_PATH##*/}\" = tpcds.yaml ]; then python -m scripts.load_tpcds --replace --sf \"$$TPCDS_SCALE\" --database-url \"$$DATABASE_URL\"; elif [ \"$${SEMANTIC_LAYER_PATH##*/}\" = nyc.yaml ]; then python -m scripts.load_nyc --replace --database-url \"$$DATABASE_URL\"; else python -m scripts.seed_db; fi && python -m scripts.grants --apply --database-url \"$$DATABASE_URL\""]
     depends_on:
       db:
         condition: service_healthy

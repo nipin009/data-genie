@@ -204,6 +204,8 @@ def validate_sql(
                              "Wildcard projections are not allowed; select approved columns explicitly.")
 
     aliases = {(a.alias_or_name or "").lower() for a in parsed.find_all(exp.Alias)}
+    sources = set(alias_map) | set(ctes) | {(s.alias or "").lower() for s in parsed.find_all(exp.Subquery, exp.Lateral,
+                                                                                             exp.Values, exp.Unnest)}
     physical_refs = [t for t in table_names if known_lower is not None and t in known_lower]
     for col in parsed.find_all(exp.Column):
         cname = (col.name or "").lower()
@@ -212,9 +214,12 @@ def validate_sql(
         if cname in policy.sensitive_columns:
             return _fail("sensitive_column",
                          f"Column '{col.name}' is restricted to protect personal or payment data.")
+        qualifier = (col.table or "").lower()
+        if qualifier and qualifier not in sources:
+            return _fail("unknown_column", f"'{col.table}' in '{col.sql()}' is not a table or alias of this query. "
+                                           f"Its FROM and JOIN clauses define: {', '.join(sorted(sources - {''}))}.")
         if known_lower is None or cname in aliases:
             continue
-        qualifier = (col.table or "").lower()
         if qualifier:
             real = alias_map.get(qualifier, qualifier)
             if real in known_lower and cname not in known_lower[real]:

@@ -31,6 +31,26 @@ def compare_results(actual, expected, ordered=False):
     return left == right if ordered else sorted(left) == sorted(right)
 
 
+def cap_requests(limit):
+    """Count model requests, and end the run cleanly (as a used-up quota does) once ``limit`` is reached."""
+    import threading
+    from app import llm
+    from app.guardrails.errors import GuardrailError
+    used, lock = {"n": 0}, threading.Lock()
+
+    def counted(call):
+        def run(*args, **kwargs):
+            with lock:
+                if limit and used["n"] >= limit:
+                    raise GuardrailError("llm_quota_exhausted", f"--max-requests {limit} reached")
+                used["n"] += 1
+            return call(*args, **kwargs)
+        return run
+
+    llm._CALLERS = {name: counted(call) for name, call in llm._CALLERS.items()}
+    return used
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--database-url", default=None)
@@ -46,6 +66,10 @@ def main():
     ap.add_argument("--provider", choices=["ollama", "gemini"], default=None,
                     help="Model provider for this run (default: LLM_PROVIDER).")
     ap.add_argument("--ids", default="", help="Comma-separated case ids to run (golden suite).")
+    ap.add_argument("--split", choices=["dev", "heldout"], default=None,
+                    help="Golden: run only the cases of this split (benchmark/everyday_nyc.yaml).")
+    ap.add_argument("--max-requests", type=int, default=0,
+                    help="Golden: stop after this many model requests (0 = no cap); finish later with --resume.")
     ap.add_argument("--temporary-sqlite", action="store_true",
                     help="Run against a disposable seeded SQLite database; useful for CI and local checks.")
     ap.add_argument("--resume", action="store_true",
@@ -92,6 +116,13 @@ def main():
         from scripts.golden import load_previous, prepare_environment, run_golden  # noqa: E402
         ids = {x.strip() for x in args.ids.split(",") if x.strip()} or None
         prepare_environment(args.provider, use_cache=args.use_cache)
+        if args.split:
+            from scripts.golden import load  # noqa: E402
+            chosen = {q["id"] for q in load(args.questions_file) if q.get("split") == args.split}
+            ids = chosen if ids is None else ids & chosen
+            if not ids:
+                ap.error(f"no cases in split {args.split!r}")
+        used = cap_requests(args.max_requests)
         previous = load_previous(args.output, args.provider) if args.resume else {}
         if previous:
             print(f"Resuming: {len(previous)} finished cases kept from {args.output}", flush=True)
@@ -107,7 +138,7 @@ def main():
                             backoff_s=args.backoff, previous=previous, checkpoint=write)
         write(report)
         print(json.dumps(report["summary"], indent=2))
-        print(f"Wrote {args.output}")
+        print(f"Wrote {args.output}; model requests: {used['n']}")
         if not report["summary"]["complete"]:
             print("INCOMPLETE: some cases did not run; finish with --resume.")
         if args.fail_on_error and (not report["summary"]["complete"]

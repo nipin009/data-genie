@@ -141,6 +141,20 @@ process is at `MAX_INFLIGHT_REQUESTS`.
    description), sometimes the model. Then run `python -m scripts.release_gate`
    before deploying.
 
+## data-refresh
+
+The Data page says the last update did not finish, or the "last updated" time is old.
+
+1. `GET /api/data-refresh` shows the last sync, whether one is running, and the last error.
+   The API log line `dataset refresh failed` has the reason. A failed sync is retried after 30 minutes.
+2. Run it by hand from `backend/` to see every step:
+   `python -m scripts.load_nyc --refresh --database-url "postgresql://$USER@/nyc?host=/tmp"`.
+   A database lock lets only one sync run at a time, and a sync that stops halfway loses nothing:
+   feeds already finished stay updated, the others start again from the same point.
+3. Source limits (HTTP 429): set `SOCRATA_APP_TOKEN` (free) or lower `--workers`.
+4. If the source changed a column, the load stops with the column's name: update the feed in `scripts/load_nyc.py`.
+5. `--replace` rebuilds the dataset from scratch. It does not touch tables people created (schema `user_tables`).
+
 ## data-exposure
 
 **Signals:** `DataGenieGuardrailSpike`, or a report that someone saw data they

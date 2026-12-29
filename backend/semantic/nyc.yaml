@@ -1,0 +1,561 @@
+# Semantic layer for NYC Open Data (scripts/load_nyc.py): live public data of the
+# City of New York, synced daily. 19 tables: 311 service requests, vehicle
+# collisions, restaurant inspections, housing violations and complaints, and
+# building permits, around shared dimensions.
+#
+# column_policy: catalog -> only the columns listed below are visible to the agent.
+# Use with: DATABASE_URL=.../nyc  TABLE_PREFIX=  SEMANTIC_LAYER_PATH=backend/semantic/nyc.yaml
+version: 2026-12-27.2
+domain:
+  name: Data Genie
+  subject: New York City data (311 requests, crashes, restaurants, housing and permits)
+  summary: 'Live NYC Open Data since January 2025, updated daily: 311 service requests, vehicle crashes, restaurant inspections,
+    housing violations and complaints, and building permits'
+  example_questions:
+  - Top 10 complaint types this year
+  - Noise complaints by month since January 2025
+  - Which borough had the most people injured in crashes this year?
+  - Average restaurant inspection score by cuisine in 2026
+  - Compare 311 requests by borough in 2025 and 2026
+time:
+  timezone: America/New_York
+  live: true
+column_policy: catalog
+legacy_rules: false
+# Public facts about places and complaints here, not personal data.
+public_terms:
+- zip code
+- zipcode
+- zip
+- postal code
+- building address
+- addresses of buildings
+- restaurant address
+# Everyday column names in tables people create -> what they join to.
+join_names:
+  borough: boroughs.borough_name
+  zip: zip_codes.zip_code
+  zipcode: zip_codes.zip_code
+  agency: agencies.agency_code
+  date: calendar.date_key
+  day: calendar.date_key
+  complaint_type: complaint_types.complaint_type
+guidance:
+- 'Every event table has a real date column that joins calendar.date_key: service_requests.created_date, crashes.crash_date, crash_vehicles.crash_date,
+  crash_people.crash_date, restaurant_inspections.inspection_date, inspection_violations.inspection_date, housing_violations.inspection_date,
+  housing_complaints.received_date, housing_problems.received_date, building_permits.issued_date.'
+- Data starts on 2025-01-01, so 2025 is a full year and the current year is still in progress. Compare a partial year with the same months of the year before when asked for growth or change to date.
+- 'Sources arrive with a short delay: 311 about 1 day, crashes, inspections and housing 1 to 5 days. For "latest" use the newest date in that table.'
+- calendar also holds future days. Start FROM the event table and join calendar; never start from calendar or LEFT JOIN events onto it.
+- 'Borough names are in boroughs.borough_name (Manhattan, Bronx, Brooklyn, Queens, Staten Island): join on borough_id. borough_id is NULL when the
+  source gave no borough; leave those out of rankings by borough, keep them in totals.'
+- 'Per capita or per 100,000 residents: count * 100000.0 / boroughs.population_2020 (2020 census).'
+- '311: a request is one row of service_requests. "Complaints" with no other subject means 311 service requests. Kinds of complaint: complaint_types.complaint_type;
+  complaint_group merges the variants ("Noise - Residential", "Noise - Vehicle" -> "Noise"), so all noise complaints are complaint_group = ''Noise''.'
+- '311: open means closed_at IS NULL, closed means closed_at IS NOT NULL. Time to close is resolution_hours (hours; divide by 24 for days); it is NULL while open.'
+- 'Crashes: one row per collision in crashes with counts of people hurt and killed. Sum those counts there; never sum them after joining crash_vehicles or crash_people,
+  which have several rows per crash.'
+- 'Crash causes: crashes.primary_factor; leave out ''Does Not Apply'', ''Other Vehicular'' and ''Unknown'' when ranking causes only if the question asks for known causes.'
+- 'Restaurant inspections: a LOWER score is better (0 = no violation points; 0-13 is grade A, 14-27 B, 28 or more C). score is NULL for some visits.
+  Letter grades are A, B and C; N = not yet graded, Z and P = grade pending.'
+- 'Housing violation classes: A = non-hazardous, B = hazardous, C = immediately hazardous, I = information order. violation_status is Open or Close.'
+- 'housing_complaints are calls about a building; each has one or more housing_problems (category, urgency). Count problems for kinds of problem and complaints for number of complaints.'
+- 'Heat or hot water: housing_problems.major_category = ''HEAT/HOT WATER'' for housing data, complaint_type ''Heat/Hot Water'' for 311 requests. The two describe many of the same calls:
+  never add them together.'
+- 'Permits: building_permits has one row per permit issue; renewals are extra rows (filing_reason), so new permits means filing_reason = ''Initial Permit''. Kinds of work are in
+  permit_work_types (several per permit): join on permit_id and count DISTINCT permit_id.'
+- 'estimated_cost is the cost of the whole job and repeats on every permit of the same job_filing_number: take MAX(estimated_cost) per job_filing_number first, then sum.'
+- When ranking buildings, restaurants or contractors, GROUP BY the key (building_id, restaurant_id) and add the name for display; different places share names.
+- 'A question for the single highest or lowest ("which borough had the most ...") returns one row: ORDER BY and LIMIT 1.'
+- 'Never join two event tables in one FROM through a shared dimension (borough, date, zip): rows multiply and totals inflate. Aggregate each in its own subquery, then join the
+  subqueries on the shared key.'
+- 'A share or percentage is part / whole of the same measure over the same period; "as a percentage" multiplies by 100. Growth % is (new - old) * 100.0 / old.'
+
+# Enforced rules (verified on every generated query; a violation goes back to the model for repair).
+checks:
+- name: no_unrequested_date_filter
+  when: '^(?!.*(\b(19|20)\d{2}\b|\b(years?|yearly|annual\w*|months?|monthly|quarters?|quarterly|q[1-4]|weeks?|weekly|weekends?|weekdays?|days?|daily|today|yesterday|tonight|hours?|hourly|morning|afternoon|evening|night|last|this|previous|prior|recent\w*|since|ago|until|before|after|between|during|latest|current\w*|now|new|newest|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|summer|winter|spring|fall|autumn|seasons?|holidays?|christmas|calendar|dates?|period|time|expired?|expir\w+)\b))'
+  forbid: '\bWHERE\b[^;]*\b(created_date|created_at|crash_date|inspection_date|received_date|issued_date|date_key|c\.year|cal\.year)\b\s*(=|<|>|IN\b|BETWEEN\b)'
+  message: 'The question names no time period, so use all the data: remove the date filter. Only filter dates when the question asks for a period.'
+
+tables:
+  calendar:
+    description: 'Dimension: one row per day. Join the event date to date_key.'
+    synonyms: [calendar]
+    unlinked: [month_name, day_name]
+    columns:
+      date_key: the day (YYYY-MM-DD)
+      year: calendar year
+      quarter: quarter 1-4
+      month: month number 1-12
+      month_name: month name (January ...)
+      month_start: first day of the month, for monthly trends across years
+      week_start: Monday of the week, for weekly trends
+      day_name: day of the week (Monday ... Sunday)
+      is_weekend: true on Saturday and Sunday
+  boroughs:
+    description: 'Dimension: the five boroughs of New York City.'
+    synonyms: [borough, boro, per capita, population, residents]
+    columns:
+      borough_id: borough key
+      borough_name: borough name
+      population_2020: residents in the 2020 census
+    enums:
+      borough_name: [Manhattan, Bronx, Brooklyn, Queens, Staten Island]
+  zip_codes:
+    description: 'Dimension: zip codes in the city and the borough most of their records name.'
+    synonyms: [zip, postal code]
+    unlinked: [zip_code]
+    columns:
+      zip_code: five-digit zip code (text)
+      borough_id: borough key
+  agencies:
+    description: 'Dimension: city agencies that handle 311 requests.'
+    synonyms: [agency, department]
+    columns:
+      agency_code: agency short code (NYPD, HPD, DSNY ...)
+      agency_name: full agency name
+    value_synonyms:
+      agency_code:
+        NYPD: [police, police department]
+        DSNY: [sanitation, sanitation department]
+        HPD: [housing department, housing preservation]
+        DOT: [transportation department, department of transportation]
+        DEP: [environmental protection]
+        DPR: [parks department, parks and recreation]
+        DOB: [buildings department, department of buildings]
+        DOHMH: [health department]
+        DHS: [homeless services]
+        TLC: [taxi and limousine]
+  complaint_types:
+    description: 'Dimension: kinds of 311 request.'
+    synonyms: [complaint, complaint type, kind of complaint, noise, parking, rodent, graffiti]
+    columns:
+      complaint_type_id: complaint type key
+      complaint_type: exact 311 complaint type (Illegal Parking, Noise - Residential ...)
+      complaint_group: complaint type without its variant ("Noise" for every "Noise - ..." type)
+    value_synonyms:
+      complaint_type:
+        Rodent: [rat, rats, rodents, mice]
+        Illegal Parking: [illegally parked, parking complaints]
+        Blocked Driveway: [blocked driveways]
+        Heat/Hot Water: [no heat, no hot water]
+        Street Light Condition: [broken street lights, street lights, street light]
+        Missed Collection: [missed trash pickup, missed garbage collection]
+  service_requests:
+    description: 'Fact: 311 service requests (complaints and requests from the public), one row per request.'
+    synonyms: ['311', request, complaint, service request, call, resolution, resolve, response time, close]
+    unlinked: [descriptor, location_type, status, community_board, channel]
+    columns:
+      request_id: request key
+      created_date: day it was made (join calendar)
+      created_at: date and time it was made
+      closed_at: date and time it was closed; NULL while open
+      resolution_hours: hours from creation to closing; NULL while open
+      agency_code: agency handling it (join agencies)
+      complaint_type_id: kind of complaint (join complaint_types)
+      descriptor: detail of the complaint (Loud Music/Party, Blocked Hydrant ...)
+      location_type: kind of place (Street/Sidewalk, Residential Building/House ...)
+      zip_code: zip code of the incident
+      borough_id: borough of the incident (join boroughs)
+      status: raw status (Open, In Progress, Closed ...); use closed_at for open or closed
+      channel: how it was made (ONLINE, PHONE, MOBILE)
+      community_board: community board of the incident
+      council_district: city council district number
+      police_precinct: police precinct number
+  crashes:
+    description: 'Fact: motor vehicle collisions reported by the police, one row per crash with injury and death counts.'
+    synonyms: [crash, collision, accident, traffic, injured, injuries, killed, deaths, fatalities, pedestrian, cyclist, motorist]
+    unlinked: [on_street, cross_street]
+    columns:
+      crash_id: crash key
+      crash_date: day of the crash (join calendar)
+      crash_hour: hour of the day 0-23
+      borough_id: borough (join boroughs); NULL when not recorded
+      zip_code: zip code; NULL when not recorded
+      on_street: street of the crash
+      cross_street: nearest cross street
+      persons_injured: people injured (all road users)
+      persons_killed: people killed (all road users)
+      pedestrians_injured: pedestrians injured
+      pedestrians_killed: pedestrians killed
+      cyclists_injured: cyclists injured
+      cyclists_killed: cyclists killed
+      motorists_injured: drivers and passengers injured
+      motorists_killed: drivers and passengers killed
+      primary_factor: main contributing factor (cause) of the crash
+  crash_vehicles:
+    description: 'Detail: vehicles involved in crashes, one row per vehicle.'
+    synonyms: [vehicle, car, truck, taxi, bus, motorcycle, vehicle type, vehicle make]
+    unlinked: [travel_direction, pre_crash_action, driver_license_status]
+    columns:
+      crash_vehicle_id: vehicle record key
+      crash_id: crash (join crashes)
+      crash_date: day of the crash (join calendar)
+      borough_id: borough of the crash
+      vehicle_type: type of vehicle (Sedan, Taxi, Bus, Bike ...)
+      vehicle_make: maker code (TOYT, HOND ...)
+      vehicle_year: model year
+      state_registration: state of the license plate
+      travel_direction: direction of travel
+      pre_crash_action: what the vehicle was doing before the crash
+      occupants: people in the vehicle
+      driver_license_status: driver license status
+      contributing_factor: factor recorded for this vehicle
+  crash_people:
+    description: 'Detail: people involved in crashes, one row per person, without names.'
+    synonyms: [person, people, driver, passenger, age, helmet, seat belt]
+    unlinked: [seat_position, safety_equipment, ejection]
+    columns:
+      crash_person_id: person record key
+      crash_id: crash (join crashes)
+      crash_date: day of the crash (join calendar)
+      borough_id: borough of the crash
+      person_type: Occupant, Pedestrian, Bicyclist or Other Motorized
+      injury_status: Injured or Killed; NULL when unhurt
+      age: age in years
+      sex: M, F or U (unknown)
+      ejection: whether the person was ejected
+      seat_position: position in the vehicle
+      safety_equipment: safety equipment used
+      injured_body_part: part of the body injured
+  restaurants:
+    description: 'Dimension: restaurants and other food places the city inspects.'
+    synonyms: [restaurant, cuisine, food, eatery, cafe]
+    unlinked: [restaurant_name, street]
+    columns:
+      restaurant_id: restaurant key
+      restaurant_name: business name (chains repeat; group by restaurant_id)
+      cuisine: type of food
+      street: street
+      borough_id: borough (join boroughs)
+      zip_code: zip code
+  restaurant_inspections:
+    description: 'Fact: health inspections of restaurants, one row per visit.'
+    synonyms: [inspection, inspected, grade, score, health inspection]
+    unlinked: [inspection_type, action, grade]
+    columns:
+      inspection_id: inspection key
+      restaurant_id: restaurant (join restaurants)
+      inspection_date: day of the visit (join calendar)
+      borough_id: borough of the restaurant
+      inspection_type: program and stage (Cycle Inspection / Initial Inspection ...)
+      action: result; "Establishment Closed by DOHMH..." means it was shut
+      score: violation points, LOWER is better
+      grade: letter grade A, B or C (N, Z, P = pending)
+  health_violation_codes:
+    description: 'Dimension: health code violations and what they mean.'
+    synonyms: [health violation, violation code, mice, roaches, flies]
+    unlinked: [violation_code, violation_description]
+    columns:
+      violation_code: health violation code
+      violation_description: what the violation is
+  inspection_violations:
+    description: 'Detail: violations found in a restaurant inspection, one row per inspection and code.'
+    synonyms: [restaurant violation, health violation, critical violation]
+    columns:
+      inspection_id: inspection (join restaurant_inspections)
+      violation_code: violation (join health_violation_codes)
+      inspection_date: day of the inspection (join calendar)
+      borough_id: borough of the restaurant
+      severity: Critical, Not Critical or Not Applicable
+  buildings:
+    description: 'Dimension: residential buildings with housing violations or complaints.'
+    synonyms: [building, landlord, apartment building, neighborhood]
+    unlinked: [building_address]
+    columns:
+      building_id: building key
+      building_address: house number and street
+      borough_id: borough (join boroughs)
+      zip_code: zip code
+      neighborhood: neighborhood name
+      council_district: city council district number
+  housing_violations:
+    description: 'Fact: housing code violations issued to buildings (HPD), one row per violation.'
+    synonyms: [housing violation, violation, hazardous, landlord, tenant, housing code]
+    unlinked: [current_status, violation_status]
+    columns:
+      violation_id: violation key
+      building_id: building (join buildings)
+      inspection_date: day it was found (join calendar)
+      borough_id: borough (join boroughs)
+      violation_class: A non-hazardous, B hazardous, C immediately hazardous, I information order
+      violation_status: Open or Close
+      current_status: detailed status
+      status_date: day of the detailed status
+      notice_issued_date: day the notice was sent
+      rent_impairing: true when it can affect the rent
+    enums:
+      violation_class: [A, B, C, I]
+    value_synonyms:
+      violation_class:
+        A: [non-hazardous, class a]
+        B: [class b]
+        C: [immediately hazardous, class c]
+        I: [information order]
+  housing_complaints:
+    description: 'Fact: complaints about conditions in residential buildings (HPD), one row per complaint.'
+    synonyms: [housing complaint, tenant complaint, tenant]
+    unlinked: [complaint_status]
+    columns:
+      complaint_id: complaint key
+      building_id: building (join buildings)
+      received_date: day it was received (join calendar)
+      borough_id: borough (join boroughs)
+      complaint_status: OPEN or CLOSE
+      status_date: day of the status
+  housing_problems:
+    description: 'Detail: problems reported in housing complaints, one row per problem.'
+    synonyms: [housing problem, heat, hot water, mold, pests, leak, elevator, emergency]
+    unlinked: [space_type, unit_type, problem_status]
+    columns:
+      problem_id: problem key
+      complaint_id: complaint (join housing_complaints)
+      received_date: day it was received (join calendar)
+      borough_id: borough (join boroughs)
+      urgency: NON EMERGENCY, EMERGENCY or IMMEDIATE EMERGENCY
+      major_category: kind of problem (HEAT/HOT WATER, PLUMBING ...)
+      minor_category: detail inside the category (MOLD, PESTS, NO LIGHTING ...); for heat it only says ENTIRE BUILDING or APARTMENT ONLY
+      space_type: room or area
+      unit_type: apartment, building-wide or public area
+      problem_status: OPEN or CLOSE
+      status_date: day of the status
+    value_synonyms:
+      major_category:
+        HEAT/HOT WATER: [heat and hot water, heat or hot water]
+  building_permits:
+    description: 'Fact: construction permits issued by the Department of Buildings, one row per permit issue or renewal.'
+    synonyms: [permit, construction, contractor, building permit, job cost]
+    unlinked: [permit_id, job_filing_number, contractor, permit_status]
+    columns:
+      permit_id: permit key
+      job_filing_number: construction job the permit belongs to (several permits per job)
+      issued_date: day it was issued (join calendar)
+      approved_date: day it was approved
+      expired_date: day it expires
+      borough_id: borough (join boroughs)
+      zip_code: zip code
+      neighborhood: neighborhood name
+      filing_reason: Initial Permit or a kind of renewal
+      permit_status: Permit Issued, Signed-off ...
+      estimated_cost: estimated cost of the whole job in dollars (repeats on every permit of the job)
+      contractor: business that applied for the permit
+  permit_work_types:
+    description: 'Detail: kinds of work a permit covers, one row per permit and kind.'
+    synonyms: [work type, kind of work, plumbing, scaffold, sidewalk shed, solar, demolition, sprinklers]
+    columns:
+      permit_id: permit (join building_permits)
+      work_type: kind of work (Plumbing, Sidewalk Shed, Solar ...)
+
+metrics:
+- {name: request_count, description: Number of 311 service requests, expression: COUNT(*), tables: [service_requests], synonyms: [number of complaints, number of requests, 311 requests, 311 calls, complaints], unit: count}
+- {name: avg_resolution_hours, description: Average hours from creation to closing of closed 311 requests, expression: AVG(resolution_hours), tables: [service_requests], synonyms: [resolution time, time to close, response time, time to resolve], unit: hours}
+- {name: crash_count, description: Number of vehicle crashes, expression: COUNT(*), tables: [crashes], synonyms: [number of crashes, crashes, collisions, accidents], unit: count}
+- {name: people_injured, description: People injured in crashes, expression: SUM(persons_injured), tables: [crashes], synonyms: [injuries, injured people], unit: count}
+- {name: people_killed, description: People killed in crashes, expression: SUM(persons_killed), tables: [crashes], synonyms: [deaths, traffic deaths, fatalities], unit: count}
+- {name: avg_inspection_score, description: 'Average restaurant inspection score, lower is better', expression: AVG(score), tables: [restaurant_inspections], synonyms: [inspection score, health score], unit: points}
+- {name: housing_violation_count, description: Number of housing code violations, expression: COUNT(*), tables: [housing_violations], synonyms: [housing violations], unit: count}
+- {name: housing_complaint_count, description: Number of housing complaints, expression: COUNT(*), tables: [housing_complaints], synonyms: [housing complaints, tenant complaints], unit: count}
+- {name: permit_count, description: Number of building permits issued including renewals, expression: COUNT(*), tables: [building_permits], synonyms: [permits issued, building permits], unit: count}
+
+examples:
+- question: Noise complaints by borough and month in 2026
+  sql: SELECT b.borough_name, cal.month_start, COUNT(*) AS complaints FROM service_requests sr JOIN complaint_types ct ON ct.complaint_type_id = sr.complaint_type_id JOIN boroughs b ON b.borough_id = sr.borough_id JOIN calendar cal ON cal.date_key = sr.created_date WHERE ct.complaint_group = 'Noise' AND cal.year = 2026 GROUP BY b.borough_name, cal.month_start ORDER BY cal.month_start, b.borough_name
+  tags: [noise, borough, month]
+- question: What share of 311 requests from 2025 is still open for each agency?
+  sql: SELECT a.agency_name, SUM(CASE WHEN sr.closed_at IS NULL THEN 1 ELSE 0 END) * 100.0 / COUNT(*) AS open_pct FROM service_requests sr JOIN agencies a ON a.agency_code = sr.agency_code JOIN calendar cal ON cal.date_key = sr.created_date WHERE cal.year = 2025 GROUP BY a.agency_name ORDER BY open_pct DESC
+  tags: [share, open, agency]
+- question: 311 requests per 100,000 residents by borough in 2025
+  sql: SELECT b.borough_name, COUNT(*) * 100000.0 / b.population_2020 AS requests_per_100k FROM service_requests sr JOIN boroughs b ON b.borough_id = sr.borough_id JOIN calendar cal ON cal.date_key = sr.created_date WHERE cal.year = 2025 GROUP BY b.borough_name, b.population_2020 ORDER BY requests_per_100k DESC
+  tags: [per, capita, residents]
+- question: Which complaint types grew the most between 2025 and 2026?
+  sql: SELECT ct.complaint_type, SUM(CASE WHEN cal.year = 2025 THEN 1 ELSE 0 END) AS requests_2025, SUM(CASE WHEN cal.year = 2026 THEN 1 ELSE 0 END) AS requests_2026, SUM(CASE WHEN cal.year = 2026 THEN 1 ELSE 0 END) - SUM(CASE WHEN cal.year = 2025 THEN 1 ELSE 0 END) AS change FROM service_requests sr JOIN complaint_types ct ON ct.complaint_type_id = sr.complaint_type_id JOIN calendar cal ON cal.date_key = sr.created_date WHERE cal.year IN (2025, 2026) GROUP BY ct.complaint_type ORDER BY change DESC LIMIT 10
+  tags: [growth, compare, year]
+- question: Pedestrians injured by hour of the day
+  sql: SELECT c.crash_hour, SUM(c.pedestrians_injured) AS pedestrians_injured FROM crashes c GROUP BY c.crash_hour ORDER BY c.crash_hour
+  tags: [pedestrians, hour, crash]
+- question: Which vehicle types were in the most deadly crashes in 2026?
+  sql: SELECT cv.vehicle_type, COUNT(DISTINCT c.crash_id) AS deadly_crashes FROM crashes c JOIN crash_vehicles cv ON cv.crash_id = c.crash_id JOIN calendar cal ON cal.date_key = c.crash_date WHERE c.persons_killed > 0 AND cal.year = 2026 AND cv.vehicle_type IS NOT NULL GROUP BY cv.vehicle_type ORDER BY deadly_crashes DESC LIMIT 10
+  tags: [vehicle, deadly, killed]
+- question: Restaurants shut by the health department by cuisine in 2025
+  sql: SELECT r.cuisine, COUNT(*) AS closures FROM restaurant_inspections ri JOIN restaurants r ON r.restaurant_id = ri.restaurant_id JOIN calendar cal ON cal.date_key = ri.inspection_date WHERE ri.action LIKE 'Establishment Closed%' AND cal.year = 2025 GROUP BY r.cuisine ORDER BY closures DESC
+  tags: [closed, shut, cuisine]
+- question: Most common critical violations in Italian restaurants
+  sql: SELECT hc.violation_code, hc.violation_description, COUNT(*) AS times_cited FROM inspection_violations iv JOIN health_violation_codes hc ON hc.violation_code = iv.violation_code JOIN restaurant_inspections ri ON ri.inspection_id = iv.inspection_id JOIN restaurants r ON r.restaurant_id = ri.restaurant_id WHERE iv.severity = 'Critical' AND r.cuisine = 'Italian' GROUP BY hc.violation_code, hc.violation_description ORDER BY times_cited DESC LIMIT 10
+  tags: [critical, violations, cuisine]
+- question: Top 10 buildings with the most open immediately hazardous violations
+  sql: SELECT b.building_id, b.building_address, bo.borough_name, COUNT(*) AS open_violations FROM housing_violations hv JOIN buildings b ON b.building_id = hv.building_id JOIN boroughs bo ON bo.borough_id = b.borough_id WHERE hv.violation_class = 'C' AND hv.violation_status = 'Open' GROUP BY b.building_id, b.building_address, bo.borough_name ORDER BY open_violations DESC LIMIT 10
+  tags: [buildings, hazardous, open]
+- question: Total estimated cost of construction jobs by borough in 2026
+  sql: SELECT b.borough_name, SUM(j.cost) AS total_cost FROM (SELECT bp.job_filing_number, bp.borough_id, MAX(bp.estimated_cost) AS cost FROM building_permits bp JOIN calendar cal ON cal.date_key = bp.issued_date WHERE cal.year = 2026 GROUP BY bp.job_filing_number, bp.borough_id) j JOIN boroughs b ON b.borough_id = j.borough_id GROUP BY b.borough_name ORDER BY total_cost DESC
+  tags: [cost, construction, borough]
+- question: New permits by kind of work in 2025
+  sql: SELECT wt.work_type, COUNT(DISTINCT bp.permit_id) AS new_permits FROM building_permits bp JOIN permit_work_types wt ON wt.permit_id = bp.permit_id JOIN calendar cal ON cal.date_key = bp.issued_date WHERE bp.filing_reason = 'Initial Permit' AND cal.year = 2025 GROUP BY wt.work_type ORDER BY new_permits DESC
+  tags: [permits, work, new]
+- question: Compare crashes and 311 street complaints by borough in 2025
+  sql: SELECT b.borough_name, x.crash_total, y.request_total FROM boroughs b JOIN (SELECT c.borough_id, COUNT(*) AS crash_total FROM crashes c JOIN calendar cal ON cal.date_key = c.crash_date WHERE cal.year = 2025 GROUP BY c.borough_id) x ON x.borough_id = b.borough_id JOIN (SELECT sr.borough_id, COUNT(*) AS request_total FROM service_requests sr JOIN complaint_types ct ON ct.complaint_type_id = sr.complaint_type_id JOIN calendar cal ON cal.date_key = sr.created_date WHERE ct.complaint_type = 'Street Condition' AND cal.year = 2025 GROUP BY sr.borough_id) y ON y.borough_id = b.borough_id ORDER BY b.borough_name
+  tags: [compare, crashes, borough]
+
+semantic_model:
+  facts:
+    requests:
+      table: service_requests
+      alias: sr
+      roles:
+        date: {column: created_date, table: calendar, key: date_key}
+        borough: {column: borough_id, table: boroughs, key: borough_id}
+        zip: {column: zip_code, table: zip_codes, key: zip_code}
+        agency: {column: agency_code, table: agencies, key: agency_code}
+        complaint: {column: complaint_type_id, table: complaint_types, key: complaint_type_id}
+        request: {column: request_id, table: service_requests, key: request_id}
+    crashes:
+      table: crashes
+      alias: cr
+      roles:
+        date: {column: crash_date, table: calendar, key: date_key}
+        borough: {column: borough_id, table: boroughs, key: borough_id}
+        zip: {column: zip_code, table: zip_codes, key: zip_code}
+        crash: {column: crash_id, table: crashes, key: crash_id}
+    vehicles:
+      table: crash_vehicles
+      alias: cv
+      roles:
+        date: {column: crash_date, table: calendar, key: date_key}
+        borough: {column: borough_id, table: boroughs, key: borough_id}
+        crash: {column: crash_id, table: crashes, key: crash_id}
+        vehicle: {column: crash_vehicle_id, table: crash_vehicles, key: crash_vehicle_id}
+    people:
+      table: crash_people
+      alias: cp
+      roles:
+        date: {column: crash_date, table: calendar, key: date_key}
+        borough: {column: borough_id, table: boroughs, key: borough_id}
+        crash: {column: crash_id, table: crashes, key: crash_id}
+        person: {column: crash_person_id, table: crash_people, key: crash_person_id}
+    restaurants:
+      table: restaurants
+      alias: r
+      roles:
+        borough: {column: borough_id, table: boroughs, key: borough_id}
+        zip: {column: zip_code, table: zip_codes, key: zip_code}
+        restaurant: {column: restaurant_id, table: restaurants, key: restaurant_id}
+    inspections:
+      table: restaurant_inspections
+      alias: ri
+      roles:
+        date: {column: inspection_date, table: calendar, key: date_key}
+        borough: {column: borough_id, table: boroughs, key: borough_id}
+        restaurant: {column: restaurant_id, table: restaurants, key: restaurant_id}
+        inspection: {column: inspection_id, table: restaurant_inspections, key: inspection_id}
+    health_violations:
+      table: inspection_violations
+      alias: iv
+      roles:
+        date: {column: inspection_date, table: calendar, key: date_key}
+        borough: {column: borough_id, table: boroughs, key: borough_id}
+        health_code: {column: violation_code, table: health_violation_codes, key: violation_code}
+        citation: {column: inspection_id, table: inspection_violations, key: inspection_id}
+    housing_violations:
+      table: housing_violations
+      alias: hv
+      roles:
+        date: {column: inspection_date, table: calendar, key: date_key}
+        borough: {column: borough_id, table: boroughs, key: borough_id}
+        building: {column: building_id, table: buildings, key: building_id}
+        housing_violation: {column: violation_id, table: housing_violations, key: violation_id}
+    housing_complaints:
+      table: housing_complaints
+      alias: hc
+      roles:
+        date: {column: received_date, table: calendar, key: date_key}
+        borough: {column: borough_id, table: boroughs, key: borough_id}
+        building: {column: building_id, table: buildings, key: building_id}
+    housing_problems:
+      table: housing_problems
+      alias: hp
+      roles:
+        date: {column: received_date, table: calendar, key: date_key}
+        borough: {column: borough_id, table: boroughs, key: borough_id}
+        problem: {column: problem_id, table: housing_problems, key: problem_id}
+    permits:
+      table: building_permits
+      alias: bp
+      roles:
+        date: {column: issued_date, table: calendar, key: date_key}
+        borough: {column: borough_id, table: boroughs, key: borough_id}
+        zip: {column: zip_code, table: zip_codes, key: zip_code}
+        permit: {column: permit_id, table: building_permits, key: permit_id}
+    permit_work:
+      table: permit_work_types
+      alias: pw
+      roles:
+        work: {column: permit_id, table: permit_work_types, key: permit_id}
+        permit: {column: permit_id, table: building_permits, key: permit_id}
+  dimensions:
+    year: {role: date, column: year, type: int, description: calendar year}
+    quarter: {role: date, column: quarter, type: int, description: 'quarter of the year, 1-4'}
+    month: {role: date, column: month, type: int, description: 'month of the year, 1-12; use to filter one month, or to group within one year'}
+    month_start: {role: date, column: month_start, type: date, description: 'calendar month as its first day (YYYY-MM-01); group by this for "by month" or "monthly" trends'}
+    week_start: {role: date, column: week_start, type: date, description: 'week as its Monday (YYYY-MM-DD); group by this for "by week"'}
+    date: {role: date, column: date_key, type: date, description: 'day (YYYY-MM-DD); use between with two dates for "last 30 days"'}
+    day_of_week: {role: date, column: day_name, description: Monday ... Sunday}
+    borough: {role: borough, column: borough_name, description: borough}
+    zip_code: {role: zip, column: zip_code, description: 'zip code (311 requests, crashes, restaurants and permits)'}
+    agency: {role: agency, column: agency_name, description: full name of the agency handling a 311 request}
+    agency_code: {role: agency, column: agency_code, description: 'agency short code (NYPD, HPD, DSNY ...); use to filter one agency'}
+    complaint_type: {role: complaint, column: complaint_type, description: 'exact 311 complaint type (Illegal Parking, Rodent, Noise - Residential ...)'}
+    complaint_group: {role: complaint, column: complaint_group, description: '311 complaint type with its variants merged; use complaint_group = Noise for all noise complaints'}
+    descriptor: {role: request, column: descriptor, description: detail of a 311 complaint}
+    location_type: {role: request, column: location_type, description: kind of place of a 311 request}
+    channel: {role: request, column: channel, description: 'how a 311 request was made: ONLINE, PHONE, MOBILE'}
+    council_district: {role: request, column: council_district, type: int, description: city council district of a 311 request}
+    police_precinct: {role: request, column: police_precinct, type: int, description: police precinct of a 311 request}
+    crash_hour: {role: crash, column: crash_hour, type: int, description: 'hour of the crash, 0-23'}
+    crash_cause: {role: crash, column: primary_factor, description: main contributing factor of the crash}
+    crash_street: {role: crash, column: on_street, description: street of the crash}
+    vehicle_type: {role: vehicle, column: vehicle_type, description: type of vehicle in a crash}
+    vehicle_make: {role: vehicle, column: vehicle_make, description: maker code of a vehicle in a crash}
+    person_type: {role: person, column: person_type, description: 'person in a crash: Occupant, Pedestrian, Bicyclist, Other Motorized'}
+    injury_status: {role: person, column: injury_status, description: Injured or Killed}
+    person_sex: {role: person, column: sex, description: 'M, F or U'}
+    cuisine: {role: restaurant, column: cuisine, description: type of food of a restaurant}
+    restaurant: {role: restaurant, column: restaurant_name, key: restaurant_id, description: an individual restaurant}
+    grade: {role: inspection, column: grade, description: 'letter grade of an inspection: A, B, C'}
+    inspection_type: {role: inspection, column: inspection_type, description: program and stage of an inspection}
+    health_violation: {role: health_code, column: violation_description, key: violation_code, description: health code violation cited}
+    severity: {role: citation, column: severity, description: 'Critical or Not Critical (restaurant violations)'}
+    building: {role: building, column: building_address, key: building_id, description: an individual residential building}
+    neighborhood: {role: building, column: neighborhood, description: neighborhood of a residential building (housing data only)}
+    violation_class: {role: housing_violation, column: violation_class, description: 'housing violation class: A non-hazardous, B hazardous, C immediately hazardous, I information'}
+    violation_status: {role: housing_violation, column: violation_status, description: 'housing violation status: Open or Close'}
+    problem_category: {role: problem, column: major_category, description: 'kind of housing problem: HEAT/HOT WATER, UNSANITARY CONDITION, PLUMBING, PAINT/PLASTER, DOOR/WINDOW, WATER LEAK, GENERAL, ELECTRIC, FLOORING/STAIRS, APPLIANCE, SAFETY, LINE OF TRAVEL, OUTSIDE BUILDING, ELEVATOR'}
+    problem_detail: {role: problem, column: minor_category, description: 'detail inside a category (MOLD, PESTS ...); heat and hot water is a problem_category, never a detail'}
+    urgency: {role: problem, column: urgency, description: 'NON EMERGENCY, EMERGENCY or IMMEDIATE EMERGENCY'}
+    work_type: {role: work, column: work_type, description: 'kind of construction work on a permit (Plumbing, Sidewalk Shed, Solar ...); only with permits_by_work_type'}
+    filing_reason: {role: permit, column: filing_reason, description: 'Initial Permit (a new permit) or a kind of renewal'}
+    permit_neighborhood: {role: permit, column: neighborhood, description: neighborhood of a building permit}
+  measures:
+    request_count: {fact: requests, sql: COUNT(*), description: 'number of 311 service requests ("complaints" with no other subject)'}
+    open_requests: {fact: requests, sql: SUM(CASE WHEN sr.closed_at IS NULL THEN 1 ELSE 0 END), description: number of 311 requests still open}
+    avg_resolution_hours: {fact: requests, sql: AVG(sr.resolution_hours), additive: false, description: average hours to close a 311 request}
+    crash_count: {fact: crashes, sql: COUNT(*), description: number of vehicle crashes}
+    people_injured: {fact: crashes, sql: SUM(cr.persons_injured), description: people injured in crashes (all road users)}
+    people_killed: {fact: crashes, sql: SUM(cr.persons_killed), description: people killed in crashes (all road users)}
+    pedestrians_injured: {fact: crashes, sql: SUM(cr.pedestrians_injured), description: pedestrians injured}
+    pedestrians_killed: {fact: crashes, sql: SUM(cr.pedestrians_killed), description: pedestrians killed}
+    cyclists_injured: {fact: crashes, sql: SUM(cr.cyclists_injured), description: cyclists injured}
+    cyclists_killed: {fact: crashes, sql: SUM(cr.cyclists_killed), description: cyclists killed}
+    motorists_injured: {fact: crashes, sql: SUM(cr.motorists_injured), description: drivers and passengers injured}
+    motorists_killed: {fact: crashes, sql: SUM(cr.motorists_killed), description: drivers and passengers killed}
+    vehicles_involved: {fact: vehicles, sql: COUNT(*), description: vehicles involved in crashes}
+    people_involved: {fact: people, sql: COUNT(*), description: 'people involved in crashes, hurt or not'}
+    avg_age_involved: {fact: people, sql: AVG(cp.age), additive: false, description: average age of people involved in crashes}
+    restaurant_count: {fact: restaurants, sql: COUNT(*), description: number of restaurants}
+    inspection_count: {fact: inspections, sql: COUNT(*), description: number of restaurant inspections}
+    avg_inspection_score: {fact: inspections, sql: AVG(ri.score), additive: false, description: 'average restaurant inspection score; LOWER is better, so best = asc'}
+    health_violation_count: {fact: health_violations, sql: COUNT(*), description: health code violations cited in restaurant inspections}
+    housing_violation_count: {fact: housing_violations, sql: COUNT(*), description: number of housing code violations}
+    housing_complaint_count: {fact: housing_complaints, sql: COUNT(*), description: number of housing (tenant) complaints}
+    housing_problem_count: {fact: housing_problems, sql: COUNT(*), description: 'number of problems reported in housing complaints; use for kinds of housing problem'}
+    permits_by_work_type: {fact: permit_work, sql: COUNT(DISTINCT pw.permit_id), additive: false, description: 'building permits that cover a kind of work; use for any question about kinds of work, always with work_type'}
+    permit_count: {fact: permits, sql: COUNT(*), description: 'building permits issued, renewals included; new permits = filing_reason Initial Permit'}

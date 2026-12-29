@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 # Workflow nodes in display order, with the label the UI shows for each.
 STEP_LABELS = {
     "cache_lookup": "Cache", "classify": "Understand", "retrieve": "Plan", "generate": "Write SQL",
-    "validate": "Validate", "repair": "Repair", "execute": "Run query",
+    "investigate": "Investigate", "validate": "Validate", "repair": "Repair", "execute": "Run query",
 }
 _PREFIX = re.compile(r"^([a-z]{1,2}|inv)_")  # TPC-DS column prefixes: d_, i_, ss_, inv_
 

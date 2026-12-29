@@ -25,5 +25,7 @@ def metadata_for(physical_name: str) -> Optional[TableMetadata]:
     from .semantic_layer import get_layer
     spec = get_layer().table(physical_name)
     if spec is None:
-        return None
+        from .user_tables import described
+        created = described(physical_name)
+        return TableMetadata(created.description or "Table created by a user.", {}) if created else None
     return TableMetadata(spec.description, dict(spec.columns), dict(spec.enums), tuple(spec.synonyms))

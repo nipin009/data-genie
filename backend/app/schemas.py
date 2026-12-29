@@ -63,6 +63,16 @@ class ChatResponse(BaseModel):
     checks: List[Dict[str, str]] = Field(default_factory=list)
     assumptions: List[str] = Field(default_factory=list)
     confidence: Optional[Dict[str, Any]] = None
+    # How the answering loop got there, in order: {kind: "look_up", note, words} or
+    # {kind: "query", note, sql, ok, rows}. Empty when the loop was not used.
+    investigation: List[Dict[str, Any]] = Field(default_factory=list)
+    # A change to one of the user's own tables: {status: need_info|pending|applied|rejected|failed|replaced,
+    # button, danger, result, resolves}. "pending" waits for POST /api/table-changes/{message_id}.
+    table_change: Optional[Dict[str, Any]] = None
+
+
+class TableChangeDecision(BaseModel):
+    decision: Literal["approve", "reject"]
 
 
 class FeedbackRequest(BaseModel):

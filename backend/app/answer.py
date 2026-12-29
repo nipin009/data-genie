@@ -104,10 +104,21 @@ def grounded_answer(question: str, columns: List[str], rows: List[Dict], chart: 
                 f"({_cell(x, first.get(x))}) to {_fmt(last.get(y))} ({_cell(x, last.get(x))}), peaking at {_fmt(peak.get(y))} in {_cell(x, peak.get(x))}.")
     # categorical breakdown
     if len(columns) == 2 and n <= 20:
-        top = rows[0]
+        name, y = columns
         items = "; ".join(f"{_cell(columns[0], r[columns[0]])}: {_fmt(r[columns[1]])}" for r in rows[:5])
         more = f" (+{n-5} more)" if n > 5 else ""
-        return f"Based on {n} groups in the database, the top result is {top[columns[0]]} with {_fmt(top[columns[1]])} {columns[1]}. Breakdown: {items}{more}."
+        ranked = [r for r in rows if isinstance(r[y], (int, float, Decimal)) and not isinstance(r[y], bool)]
+        if len(ranked) < 2:
+            return f"I found {n} rows in the database. {items}{more}."
+        high, low = max(ranked, key=lambda r: r[y]), min(ranked, key=lambda r: r[y])
+        label = _label(y).lower()
+        if high[y] == low[y]:
+            return f"All {n} rows have the same {label}: {_fmt(high[y])}. {items}{more}."
+        first, last = ("highest", high), ("lowest", low)
+        if rows[0][y] == low[y]:  # sorted upwards, or the smallest few were asked for
+            first, last = last, first
+        return (f"{_cell(name, first[1][name])} has the {first[0]} {label} of the {n} shown, {_fmt(first[1][y])}; "
+                f"{_cell(name, last[1][name])} has the {last[0]}, {_fmt(last[1][y])}. Breakdown: {items}{more}.")
     # row listing
     shown = min(n, 5)
     head = "; ".join(

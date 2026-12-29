@@ -488,6 +488,31 @@ def _words(text: str) -> List[str]:
     return re.findall(r"[a-z0-9]+", (text or "").lower())
 
 
+_N_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+_ASKED_N = re.compile(r" (?:top|bottom|which|what|the) (\d{1,3}|" + "|".join(_N_WORDS) + r") ")
+_HIGH = re.compile(r" (?:top|most|highest|largest|biggest|greatest|longest|slowest) ")
+_LOW = re.compile(r" (?:bottom|least|fewest|lowest|smallest|shortest|fastest|quickest) ")
+
+
+def complete_ranking(plan: ModelPlan, question: str) -> Optional[str]:
+    """Fill in a ranking the question states but the planner left out ("which 5 agencies take the longest").
+
+    Returns why the plan cannot be used when the direction is unclear ("best 5" depends on the measure).
+    """
+    q = " " + " ".join(_words(question)) + " "
+    asked = _ASKED_N.search(q)
+    high, low = bool(_HIGH.search(q)), bool(_LOW.search(q))
+    if plan.top_n or not plan.group_by or not asked or not (high or low or re.search(r" (?:best|worst) ", q)):
+        return None
+    if high == low:
+        return "the ranking direction is unclear"
+    if len(plan.measures) != 1:
+        return "a ranking needs one measure"
+    plan.top_n = _N_WORDS.get(asked.group(1)) or int(asked.group(1)) or None
+    plan.order = "desc" if high else "asc"
+    return None
+
+
 def ungrounded(model: SemanticModel, plan: ModelPlan, question: str, resolved: Sequence[str] = (),
                previous: Optional[dict] = None) -> Optional[str]:
     """Why a filter value is not backed by the conversation, or None when every value is.

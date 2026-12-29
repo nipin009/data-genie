@@ -97,6 +97,30 @@ def history(cid: str, limit: int = 50, owner_id: str = "local", allow_admin: boo
     return messages
 
 
+def get_message(message_id: str, owner_id: str = "local", allow_admin: bool = False) -> Dict[str, Any]:
+    """One assistant message with its metadata; only its owner (or an admin) may see it."""
+    ensure_tables()
+    with get_engine().connect() as conn:
+        row = conn.execute(text("""SELECT s.owner_id, m.conversation_id, m.metadata FROM datagenie_messages m
+            JOIN datagenie_sessions s ON s.conversation_id = m.conversation_id
+            WHERE m.message_id = :id AND m.role = 'assistant'"""), {"id": message_id}).mappings().first()
+    if not row:
+        raise LookupError("Message not found.")
+    if row["owner_id"] != owner_id and not allow_admin:
+        raise PermissionError("This message belongs to another principal.")
+    return {"conversation_id": row["conversation_id"], "raw": row["metadata"],
+            "metadata": json.loads(row["metadata"]) if row["metadata"] else {}}
+
+
+def replace_metadata(message_id: str, raw: Optional[str], metadata: Dict[str, Any]) -> bool:
+    """Store new metadata only if it still equals ``raw``; False when someone else changed it first."""
+    with get_engine().begin() as conn:
+        done = conn.execute(text("""UPDATE datagenie_messages SET metadata = :new
+            WHERE message_id = :id AND metadata = :old"""),
+            {"new": json.dumps(metadata), "id": message_id, "old": raw})
+    return bool(done.rowcount)
+
+
 def set_pending(
     cid: str,
     questions: List[str],

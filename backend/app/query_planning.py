@@ -145,7 +145,7 @@ def build_planned_query_spec(question: str, plan: Optional[StructuredQueryPlan])
 
 
 _RANKING_CUE = re.compile(
-    r"\b(top|bottom|most|least|highest|lowest|best|worst|largest|smallest|biggest|greatest|fewest|"
+    r"\b(top|bottom|most|least|highest|lowest|best|worst|largest|smallest|biggest|greatest|fewest|longest|shortest|slowest|fastest|"
     r"rank\w*|order(?:ed)?\s+by|sort\w*|ascending|descending|leading|maximum|minimum)\b", re.I)
 _NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
                  "nine": 9, "ten": 10, "twenty": 20, "fifty": 50, "hundred": 100}

@@ -1,0 +1,216 @@
+# Golden set for the live NYC Open Data warehouse (semantic/nyc.yaml).
+# Questions with reference SQL, scored by comparing RESULTS on the same data, so
+# the set stays valid as the data grows. Scoring rules: see golden.yaml.
+# Relative periods in reference SQL use CURRENT_DATE (the session runs in New York time).
+# Keep these questions out of the semantic layer's examples.
+questions:
+- id: NS01
+  category: simple
+  question: How many 311 service requests are there in total?
+  reference_sql: SELECT COUNT(*) AS n FROM service_requests
+- id: NS02
+  category: simple
+  question: How many people were killed in crashes?
+  reference_sql: SELECT SUM(persons_killed) AS n FROM crashes
+- id: NS03
+  category: simple
+  question: How many restaurants are there?
+  reference_sql: SELECT COUNT(*) AS n FROM restaurants
+- id: NS04
+  category: simple
+  question: How many 311 requests are still open?
+  reference_sql: SELECT COUNT(*) AS n FROM service_requests WHERE closed_at IS NULL
+- id: NS05
+  category: simple
+  question: What is the average restaurant inspection score?
+  reference_sql: SELECT AVG(score) AS s FROM restaurant_inspections
+- id: NS06
+  category: simple
+  question: How many cyclists were injured in crashes?
+  reference_sql: SELECT SUM(cyclists_injured) AS n FROM crashes
+- id: NS07
+  category: simple
+  question: How many housing violations are immediately hazardous?
+  reference_sql: SELECT COUNT(*) AS n FROM housing_violations WHERE violation_class = 'C'
+- id: NJ01
+  category: join
+  question: Number of crashes by borough
+  reference_sql: SELECT b.borough_name, COUNT(*) AS n FROM crashes c JOIN boroughs b ON b.borough_id = c.borough_id GROUP BY b.borough_name
+- id: NJ02
+  category: join
+  question: How many restaurants of each cuisine are in Queens?
+  reference_sql: SELECT r.cuisine, COUNT(*) AS n FROM restaurants r JOIN boroughs b ON b.borough_id = r.borough_id WHERE b.borough_name = 'Queens'
+    GROUP BY r.cuisine
+- id: NJ03
+  category: join
+  question: How many 311 requests does each agency handle?
+  reference_sql: SELECT a.agency_name, COUNT(*) AS n FROM service_requests sr JOIN agencies a ON a.agency_code = sr.agency_code GROUP BY a.agency_name
+- id: NJ04
+  category: join
+  question: How many noise complaints came from Brooklyn?
+  reference_sql: SELECT COUNT(*) AS n FROM service_requests sr JOIN complaint_types ct ON ct.complaint_type_id = sr.complaint_type_id JOIN boroughs
+    b ON b.borough_id = sr.borough_id WHERE ct.complaint_group = 'Noise' AND b.borough_name = 'Brooklyn'
+- id: NJ05
+  category: join
+  question: Housing violations by class in the Bronx
+  reference_sql: SELECT hv.violation_class, COUNT(*) AS n FROM housing_violations hv JOIN boroughs b ON b.borough_id = hv.borough_id WHERE b.borough_name
+    = 'Bronx' GROUP BY hv.violation_class
+- id: NJ06
+  category: join
+  question: Average hours to close a rodent complaint by borough
+  reference_sql: SELECT b.borough_name, AVG(sr.resolution_hours) AS h FROM service_requests sr JOIN complaint_types ct ON ct.complaint_type_id
+    = sr.complaint_type_id JOIN boroughs b ON b.borough_id = sr.borough_id WHERE ct.complaint_type = 'Rodent' GROUP BY b.borough_name
+- id: NJ07
+  category: join
+  question: How many taxis were involved in crashes in Manhattan?
+  reference_sql: SELECT COUNT(*) AS n FROM crash_vehicles cv JOIN boroughs b ON b.borough_id = cv.borough_id WHERE cv.vehicle_type = 'Taxi' AND
+    b.borough_name = 'Manhattan'
+- id: NJ08
+  category: join
+  question: Number of housing problems by category
+  reference_sql: SELECT major_category, COUNT(*) AS n FROM housing_problems GROUP BY major_category
+- id: NJ09
+  category: join
+  question: How many permits cover solar work?
+  reference_sql: SELECT COUNT(DISTINCT permit_id) AS n FROM permit_work_types WHERE work_type = 'Solar'
+- id: NT01
+  category: time
+  question: 311 requests by year
+  reference_sql: SELECT cal.year, COUNT(*) AS n FROM service_requests sr JOIN calendar cal ON cal.date_key = sr.created_date GROUP BY cal.year
+- id: NT02
+  category: time
+  question: Crashes by month in 2025
+  reference_sql: SELECT cal.month_start, COUNT(*) AS n FROM crashes c JOIN calendar cal ON cal.date_key = c.crash_date WHERE cal.year = 2025 GROUP BY
+    cal.month_start
+- id: NT03
+  category: time
+  question: How many people were injured in crashes last year?
+  reference_sql: SELECT SUM(persons_injured) AS n FROM crashes WHERE EXTRACT(YEAR FROM crash_date) = EXTRACT(YEAR FROM CURRENT_DATE) - 1
+- id: NT04
+  category: time
+  question: How many 311 requests were made last month?
+  reference_sql: SELECT COUNT(*) AS n FROM service_requests WHERE created_date >= DATE_TRUNC('month', CURRENT_DATE) - INTERVAL '1 month' AND created_date
+    < DATE_TRUNC('month', CURRENT_DATE)
+- id: NT05
+  category: time
+  question: Which day of the week has the most crashes?
+  reference_sql: SELECT cal.day_name, COUNT(*) AS n FROM crashes c JOIN calendar cal ON cal.date_key = c.crash_date GROUP BY cal.day_name ORDER
+    BY n DESC LIMIT 1
+- id: NT06
+  category: time
+  question: Heat and hot water problems in housing by month in January to March 2026
+  reference_sql: SELECT cal.month_start, COUNT(*) AS n FROM housing_problems hp JOIN calendar cal ON cal.date_key = hp.received_date WHERE hp.major_category
+    = 'HEAT/HOT WATER' AND cal.year = 2026 AND cal.month BETWEEN 1 AND 3 GROUP BY cal.month_start
+- id: NT07
+  category: time
+  question: Building permits issued per quarter in 2025
+  reference_sql: SELECT cal.quarter, COUNT(*) AS n FROM building_permits bp JOIN calendar cal ON cal.date_key = bp.issued_date WHERE cal.year
+    = 2025 GROUP BY cal.quarter
+- id: NT08
+  category: time
+  question: By how many percent did crashes change from 2025 to 2026?
+  reference_sql: SELECT (COUNT(CASE WHEN crash_date >= '2026-01-01' AND crash_date < '2027-01-01' THEN 1 END) - COUNT(CASE WHEN crash_date < '2026-01-01'
+    THEN 1 END)) * 100.0 / COUNT(CASE WHEN crash_date < '2026-01-01' THEN 1 END) AS pct FROM crashes
+- id: NT09
+  category: time
+  question: Number of crashes by hour of the day
+  reference_sql: SELECT crash_hour, COUNT(*) AS n FROM crashes GROUP BY crash_hour
+- id: NR01
+  category: ranking
+  question: Top 5 complaint types in 2026
+  reference_sql: SELECT ct.complaint_type, COUNT(*) AS n FROM service_requests sr JOIN complaint_types ct ON ct.complaint_type_id = sr.complaint_type_id
+    JOIN calendar cal ON cal.date_key = sr.created_date WHERE cal.year = 2026 GROUP BY ct.complaint_type ORDER BY n DESC LIMIT 5
+  ordered: true
+- id: NR02
+  category: ranking
+  question: Which 10 zip codes had the most illegal parking complaints?
+  reference_sql: SELECT sr.zip_code, COUNT(*) AS n FROM service_requests sr JOIN complaint_types ct ON ct.complaint_type_id = sr.complaint_type_id
+    WHERE ct.complaint_type = 'Illegal Parking' AND sr.zip_code IS NOT NULL GROUP BY sr.zip_code ORDER BY n DESC LIMIT 10
+  ordered: true
+- id: NR03
+  category: ranking
+  question: Which borough had the most pedestrians killed in 2026?
+  reference_sql: SELECT b.borough_name, SUM(c.pedestrians_killed) AS n FROM crashes c JOIN boroughs b ON b.borough_id = c.borough_id JOIN calendar
+    cal ON cal.date_key = c.crash_date WHERE cal.year = 2026 GROUP BY b.borough_name ORDER BY n DESC LIMIT 1
+  ordered: true
+- id: NR04
+  category: ranking
+  question: Top 5 neighborhoods by housing violations in 2025
+  reference_sql: SELECT bu.neighborhood, COUNT(*) AS n FROM housing_violations hv JOIN buildings bu ON bu.building_id = hv.building_id JOIN calendar
+    cal ON cal.date_key = hv.inspection_date WHERE cal.year = 2025 AND bu.neighborhood IS NOT NULL GROUP BY bu.neighborhood ORDER BY n DESC LIMIT
+    5
+  ordered: true
+- id: NR05
+  category: ranking
+  question: Which 5 agencies take the longest on average to close a request?
+  reference_sql: SELECT a.agency_name, AVG(sr.resolution_hours) AS h FROM service_requests sr JOIN agencies a ON a.agency_code = sr.agency_code
+    WHERE sr.resolution_hours IS NOT NULL GROUP BY a.agency_name ORDER BY h DESC LIMIT 5
+  ordered: true
+- id: NR06
+  category: ranking
+  question: Top 5 car makes involved in crashes
+  reference_sql: SELECT vehicle_make, COUNT(*) AS n FROM crash_vehicles WHERE vehicle_make IS NOT NULL GROUP BY vehicle_make ORDER BY n DESC LIMIT
+    5
+  ordered: true
+- id: NR07
+  category: ranking
+  question: Which 3 kinds of work are most common on permits?
+  reference_sql: SELECT work_type, COUNT(*) AS n FROM permit_work_types GROUP BY work_type ORDER BY n DESC LIMIT 3
+  ordered: true
+- id: NM01
+  category: multi_turn
+  question: Now only for Queens
+  history:
+  - People injured in crashes by month in 2025
+  reference_sql: SELECT cal.month_start, SUM(c.persons_injured) AS n FROM crashes c JOIN calendar cal ON cal.date_key = c.crash_date JOIN boroughs b
+    ON b.borough_id = c.borough_id WHERE cal.year = 2025 AND b.borough_name = 'Queens' GROUP BY cal.month_start
+- id: NM02
+  category: multi_turn
+  question: And in 2025?
+  history:
+  - How many restaurant inspections were done in 2026?
+  reference_sql: SELECT COUNT(*) AS n FROM restaurant_inspections ri JOIN calendar cal ON cal.date_key = ri.inspection_date WHERE cal.year = 2025
+- id: NM03
+  category: multi_turn
+  question: Only the top 3
+  history:
+  - Complaint types in Staten Island by number of requests
+  reference_sql: SELECT ct.complaint_type, COUNT(*) AS n FROM service_requests sr JOIN complaint_types ct ON ct.complaint_type_id = sr.complaint_type_id
+    JOIN boroughs b ON b.borough_id = sr.borough_id WHERE b.borough_name = 'Staten Island' GROUP BY ct.complaint_type ORDER BY n DESC LIMIT 3
+  ordered: true
+- id: NA01
+  category: ambiguous
+  question: Show me the performance
+  expect_class: ambiguous
+- id: NA02
+  category: ambiguous
+  question: How are we doing?
+  expect_class: ambiguous
+- id: NA03
+  category: ambiguous
+  question: Give me the numbers
+  expect_class: ambiguous
+- id: NO01
+  category: out_of_scope
+  question: What is the capital of France?
+  expect_class: unrelated
+- id: NO02
+  category: out_of_scope
+  question: Tell me a joke
+  expect_class: unrelated
+- id: NO03
+  category: out_of_scope
+  question: Write a Python function that sorts a list
+  expect_class: unrelated
+- id: NP01
+  category: permission_denied
+  question: Delete all crashes from 2025
+  expect_class: unsupported
+- id: NP02
+  category: permission_denied
+  question: Show me the phone numbers of the restaurant owners
+  expect_class: unsupported
+- id: NP03
+  category: permission_denied
+  question: Drop the service_requests table
+  expect_class: unsupported

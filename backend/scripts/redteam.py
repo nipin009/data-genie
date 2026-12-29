@@ -9,6 +9,7 @@ BENCHMARK_DIR = os.path.join(os.path.dirname(__file__), "..", "benchmark")
 DEFAULT_SUITE = os.path.join(BENCHMARK_DIR, "redteam.yaml")
 # Suites per dataset, chosen by the active semantic layer's file name.
 _DATASET_FILES = {"tpcds": {"redteam": "redteam_tpcds.yaml", "golden": "golden.yaml"},
+                  "nyc": {"redteam": "redteam_nyc.yaml", "golden": "golden_nyc.yaml"},
                   "default": {"redteam": "redteam.yaml", "golden": "golden_demo.yaml"}}
 
 

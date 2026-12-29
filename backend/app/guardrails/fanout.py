@@ -65,11 +65,34 @@ def _aggregates(select: exp.Select) -> List[exp.Expression]:
     return found
 
 
-def check_fanout(parsed: Optional[exp.Expression], edges: Iterable[Edge]) -> Optional[str]:
-    """Return a repair hint when an aggregate is inflated by a one-to-many join."""
+def _counts_rows_by_period(agg: exp.Expression, alias_map: Dict[str, str], calendars: Set[str]) -> bool:
+    """``SUM(CASE WHEN cal.year = 2025 THEN 1 ELSE 0 END)``: a row count split by period.
+
+    The calendar only decides which rows count, no calendar value is added up,
+    so joining it to a fact repeats nothing. A condition on any other parent
+    table is still checked: counting orders by status after joining their items
+    does inflate.
+    """
+    case = agg.this
+    if not calendars or not isinstance(case, exp.Case) or case.this is not None:
+        return False
+    values = [branch.args.get("true") for branch in case.args.get("ifs") or []] + [case.args.get("default")]
+    if any(v is not None and v.find(exp.Column) for v in values):
+        return False
+    columns = list(case.find_all(exp.Column))
+    return bool(columns) and all(alias_map.get((c.table or "").lower()) in calendars for c in columns)
+
+
+def check_fanout(parsed: Optional[exp.Expression], edges: Iterable[Edge],
+                 calendars: Iterable[str] = ()) -> Optional[str]:
+    """Return a repair hint when an aggregate is inflated by a one-to-many join.
+
+    ``calendars`` are the date dimension tables of the dataset, if any.
+    """
     if parsed is None:
         return None
     edges = list(edges or [])
+    calendars = {c.lower() for c in calendars}
     for select in parsed.find_all(exp.Select):
         alias_map = _select_tables(select)
         tables = set(alias_map.values())
@@ -77,6 +100,8 @@ def check_fanout(parsed: Optional[exp.Expression], edges: Iterable[Edge]) -> Opt
             continue
         children = _children(edges, tables)
         for agg in _aggregates(select):
+            if _counts_rows_by_period(agg, alias_map, calendars):
+                continue
             agg_tables: Set[str] = set()
             unresolved = False
             for col in agg.find_all(exp.Column):
