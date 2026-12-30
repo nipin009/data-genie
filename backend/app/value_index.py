@@ -219,6 +219,7 @@ def for_question(question: str, snapshot, max_lines: int = 14) -> str:
     return "\n".join(out)
 
 
+LEFT_OUT = "Incomplete list:"  # starts a note that is worth one more look
 STRAY = "Too broad:"  # starts a note that must be dealt with before answering
 
 
@@ -300,7 +301,7 @@ def filter_notes(tree: Optional[exp.Expression], snapshot) -> List[str]:
         listed = [str(i.this) for i in wanted if isinstance(i, exp.Literal) and i.is_string]
         word, missed = _left_out(listed, values, not isinstance(node.this, exp.Column))
         if missed:
-            notes.append(f"{name}: your list leaves out {len(missed)} other value{'' if len(missed) == 1 else 's'} with "
+            notes.append(f"{LEFT_OUT} {name}: your list leaves out {len(missed)} other value{'' if len(missed) == 1 else 's'} with "
                          f"\"{word}\": {'; '.join(_short(v) for v in missed[:12])}. Add those that are meant too.")
         folded = {v.lower() for v in values} if not isinstance(node.this, exp.Column) else set(values)
         for item in wanted:

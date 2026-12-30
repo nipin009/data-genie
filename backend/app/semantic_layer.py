@@ -426,7 +426,14 @@ def get_layer() -> SemanticLayer:
     key = (str(path), _mtime(path), _mtime(examples_path(path)))
     with _lock:
         if _cached is None or key != _cached_key:
-            _cached, _cached_key = load(path), key
+            try:
+                _cached = load(path)
+            except (SemanticLayerError, OSError, yaml.YAMLError) as exc:
+                if _cached is None or _cached_key is None or _cached_key[0] != key[0]:
+                    raise  # at the start there is nothing to fall back to
+                # A bad edit must not take a running app down: keep the last good version until the file is fixed.
+                log.error("semantic layer %s not reloaded, keeping the last good version: %s", path.name, exc)
+            _cached_key = key
         return _cached
 
 

@@ -194,3 +194,11 @@ def test_conditions_on_describing_tables_are_not_fanout(layer, ddl):
     assert fan(f"SELECT SUM(CASE WHEN b.borough_name = 'Queens' THEN b.population_2020 END) {joined}")
     assert fan("SELECT COUNT(CASE WHEN r.cuisine = 'Pizza' THEN 1 END) FROM restaurants r "
                "JOIN restaurant_inspections i ON i.restaurant_id = r.restaurant_id")
+
+
+def test_the_worst_score_is_a_single_inspection():
+    from app import semantic_layer, semantic_model
+    model = semantic_layer.parse(_yaml("semantic/nyc.yaml")).model
+    plan = semantic_model.plan_type(model)(compilable=True, measures=["worst_inspection_score"], group_by=["restaurant"],
+                                           top_n=1, order="desc")
+    assert "MAX(ri.score)" in semantic_model.compile_plan(model, plan).sql

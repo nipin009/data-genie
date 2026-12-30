@@ -79,6 +79,8 @@ class Measure:
     sum_of: Tuple[str, ...] = ()
     additive: bool = True
     description: str = ""
+    # Column values the measure already stands for: cyclists_injured needs no person_type or injury_status filter.
+    implies: Tuple[Tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -188,7 +190,7 @@ def parse_model(raw: Optional[dict], columns: Dict[str, Sequence[str]]) -> Optio
     for name, body in (raw.get("measures") or {}).items():
         body = body or {}
         where = f"semantic_model.measures.{name}"
-        _keys(where, body, {"fact", "sql", "sum_of", "additive", "description"})
+        _keys(where, body, {"fact", "sql", "sum_of", "additive", "description", "implies"})
         if body.get("sum_of"):
             measures[str(name)] = Measure(str(name), sum_of=tuple(str(x) for x in body["sum_of"]),
                                           description=str(body.get("description") or ""))
@@ -199,7 +201,8 @@ def parse_model(raw: Optional[dict], columns: Dict[str, Sequence[str]]) -> Optio
         if not body.get("sql"):
             raise ModelError(f"{where}: needs sql")
         measures[str(name)] = Measure(str(name), fact, str(body["sql"]), (), bool(body.get("additive", True)),
-                                      str(body.get("description") or ""))
+                                      str(body.get("description") or ""),
+                                      tuple((str(k).lower(), str(v).lower()) for k, v in (body.get("implies") or {}).items()))
     for m in measures.values():
         for part in m.sum_of:
             p = measures.get(part)
@@ -438,6 +441,8 @@ def compile_plan(model: SemanticModel, plan: ModelPlan, physical: Callable[[str]
     for table, col, value in required:
         if any(d.table == table and col in d.columns and any(str(v).lower() == str(value).lower() for v in vals)
                for d, _, vals in filters):
+            continue
+        if all((col.lower(), str(value).lower()) in model.measures[m].implies for m in measures):
             continue
         usable = [d for d in model.dimensions.values() if d.table == table and d.columns == (col,)
                   and all(model.supports(m, d.name) for m in measures)]

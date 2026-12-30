@@ -560,7 +560,8 @@ def node_classify(state: AgentState) -> AgentState:
     previous = None
     if use_agent:
         # The same call wrote the complete question, from the whole conversation.
-        if c.label == "in_scope" and 3 <= len(c.standalone) <= 500 and c.standalone != question:
+        # A question in English without a conversation stays as asked: rewording it can only change its meaning.
+        if (state.get("history") or c.language) and c.label == "in_scope" and 3 <= len(c.standalone) <= 500 and c.standalone != question:
             log.info("read with the conversation: %s -> %s", redact(question, 80), redact(c.standalone, 200))
             out["question"], out["asked"] = c.standalone, question
     elif c.label == "in_scope":
@@ -873,6 +874,9 @@ def _agent_hints(state: AgentState, snap) -> str:
                      f"differ:\n{delimited('message', state['asked'])}")
     if state.get("language"):
         lines.append(f"The person wrote in {state['language']}: write note, answer, question and options in {state['language']}.")
+    if str(state.get("class_reason", "")).startswith("To be checked"):
+        lines.append(f"A first reading was not sure about this message. {state['class_reason']}. Decide yourself: ask_user when "
+                     "it could be about several quite different things and neither its words nor the conversation say which.")
     values = value_index.for_question(state["question"], snap)
     if values:
         lines.append(f"Words of the question that occur in the data (they may or may not be what is meant):\n"

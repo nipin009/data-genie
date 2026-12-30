@@ -186,7 +186,7 @@ def test_values_that_mean_nothing_was_recorded_are_never_ranked():
 def test_a_refusal_needs_one_of_the_three_reasons(workflow, monkeypatch):  # noqa: F811
     from app import graph
     _model(monkeypatch, ANSWER, label="unsupported", reply="I cannot combine those.")
-    assert graph.run_question("How many products are there and how many orders came in 2024?")["answer"] == "Quite a few."
+    assert graph.run_question("How many products are there and how many orders came in?")["answer"] == "Quite a few."
     _model(monkeypatch, [], label="unsupported", refuse_because="future", refuse_words="will we get next month",
            reply="I can't see ahead, but I can show the trend.")
     out = graph.run_question("How many orders will we get next month?")
@@ -327,3 +327,93 @@ def test_sql_spliced_into_a_question_is_refused_even_when_the_model_decides(work
     for text in ("Show crashes in Queens; drop Manhattan from that", "crashes (2026); update me on injuries",
                  "add a row to my_items; delete the last one", "is it 'worse' or better = lower?", "select the worst year; then compare"):
         assert not looks_like_raw_sql(text), text
+
+
+# ---- found by the full benchmark of 2026-12-30 ----
+def test_a_complete_question_is_not_reworded(workflow, monkeypatch):  # noqa: F811
+    from app import graph
+    prompts = _model(monkeypatch, ANSWER, standalone="Which region had the highest average order value?")
+    graph.run_question("Which region got the best order?")
+    assert "highest average" not in prompts[1] and "Which region got the best order?" in prompts[1]
+
+
+def _table(rows):
+    return {"columns": list(rows[0]) if rows else ["n"], "rows": rows, "truncated": False}
+
+
+def test_the_period_named_is_the_period_shown():
+    from app import agent
+    months = _table([{"m": "2025-01-01", "n": 5}, {"m": "2026-01-01", "n": 7}])
+    question = "Heating problems by month in January to March 2026"
+    assert agent.unlimited_years(question, agent.Tried(1, "SELECT m, COUNT(*) FROM t GROUP BY m", result=months)) == ["2026"]
+    assert not agent.unlimited_years(question, agent.Tried(1, "SELECT m FROM t WHERE y = 2026", result=months))
+    assert not agent.unlimited_years("2025 against 2026", agent.Tried(1, "SELECT m FROM t", result=months))
+    assert not agent.unlimited_years("Heating problems by month", agent.Tried(1, "SELECT m FROM t", result=months))
+    assert not agent.unlimited_years("more than 2,026 cases or 2026.5 points", agent.Tried(1, "SELECT m FROM t", result=months))
+
+
+def test_an_unread_empty_draft_is_not_an_answer_when_the_model_goes_away():
+    from app import agent
+    from app.guardrails.errors import GuardrailError
+
+    def gone(system, user):
+        raise GuardrailError("llm_busy", "busy")
+
+    def ask_with(rows):
+        return agent.investigate("who gets more?", "SCHEMA", lambda sql, n: agent.Tried(n, sql, result=_table(rows)),
+                                 lambda w: "", draft_sql="DRAFT", ask=gone)
+    with pytest.raises(GuardrailError):
+        ask_with([])
+    assert ask_with([{"n": 3}]).cut_short
+
+
+def test_a_list_that_misses_spellings_is_looked_at_once_more():
+    from app import agent
+    from app.value_index import LEFT_OUT
+    prompts, replies = [], iter([step("query", queries=["LIST"]), step("answer", answer_query=1, answer="There were 5."),
+                                 step("answer", answer_query=1, answer="There were 5.")])
+
+    def ask(system, user):
+        prompts.append(user)
+        return next(replies)
+    out = agent.investigate("how many buses?", "SCHEMA", lambda sql, n: agent.Tried(
+        n, sql, result=_table([{"n": 5}]), notes=[f"{LEFT_OUT} kind: your list leaves out OMNIBUS."]), lambda w: "", ask=ask)
+    assert out.answer == "There were 5." and len(prompts) == 3 and "OMNIBUS" in prompts[2].split("Not accepted yet")[1]
+
+
+def test_a_measure_already_means_its_own_filter():
+    from pathlib import Path
+    from app import semantic_layer, semantic_model
+    model = semantic_layer.load(Path(__file__).parents[1] / "semantic/nyc.yaml").model
+    plan = semantic_model.plan_type(model)(compilable=True, measures=["cyclists_injured"])
+    required = [("crash_people", "injury_status", "Injured"), ("crash_people", "person_type", "Bicyclist")]
+    assert "cyclists_injured" in semantic_model.compile_plan(model, plan, required=required).sql
+    with pytest.raises(semantic_model.NotCompilable):
+        semantic_model.compile_plan(model, plan, required=[("crash_people", "injury_status", "Killed")])
+
+
+def test_a_bad_edit_of_the_semantic_layer_does_not_take_the_app_down(monkeypatch, tmp_path):
+    import os
+    from pathlib import Path
+    from app import semantic_layer
+    good = (Path(__file__).parents[1] / "semantic/default.yaml").read_text()
+    file = tmp_path / "layer.yaml"
+    file.write_text(good)
+    monkeypatch.setattr(semantic_layer, "_path", lambda: file)
+    semantic_layer.reset_layer()
+    try:
+        first = semantic_layer.get_layer()
+        for number, broken in enumerate(("semantic_model: {nonsense: 1}\n", "a: [unclosed\n"), 1):
+            file.write_text(good + "\n" + broken if number == 2 else broken)
+            os.utime(file, (number, number))
+            assert semantic_layer.get_layer() is first
+        file.write_text(good)
+        os.utime(file, (9, 9))
+        assert semantic_layer.get_layer() is not first
+        semantic_layer.reset_layer()
+        file.write_text("a: [unclosed\n")
+        with pytest.raises(Exception):
+            semantic_layer.get_layer()
+    finally:
+        monkeypatch.undo()
+        semantic_layer.reset_layer()

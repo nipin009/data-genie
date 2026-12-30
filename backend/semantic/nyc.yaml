@@ -5,7 +5,7 @@
 #
 # column_policy: catalog -> only the columns listed below are visible to the agent.
 # Use with: DATABASE_URL=.../nyc  TABLE_PREFIX=  SEMANTIC_LAYER_PATH=backend/semantic/nyc.yaml
-version: 2026-12-30.1
+version: 2026-12-30.2
 domain:
   name: Data Genie
   subject: New York City data (311 requests, crashes, restaurants, housing and permits)
@@ -548,20 +548,21 @@ semantic_model:
     open_requests: {fact: requests, sql: SUM(CASE WHEN sr.closed_at IS NULL THEN 1 ELSE 0 END), description: number of 311 requests still open}
     avg_resolution_hours: {fact: requests, sql: AVG(sr.resolution_hours), additive: false, description: average hours to close a 311 request}
     crash_count: {fact: crashes, sql: COUNT(*), description: number of vehicle crashes}
-    people_injured: {fact: crashes, sql: SUM(cr.persons_injured), description: people injured in crashes (all road users)}
-    people_killed: {fact: crashes, sql: SUM(cr.persons_killed), description: people killed in crashes (all road users)}
-    pedestrians_injured: {fact: crashes, sql: SUM(cr.pedestrians_injured), description: pedestrians injured}
-    pedestrians_killed: {fact: crashes, sql: SUM(cr.pedestrians_killed), description: pedestrians killed}
-    cyclists_injured: {fact: crashes, sql: SUM(cr.cyclists_injured), description: cyclists injured}
-    cyclists_killed: {fact: crashes, sql: SUM(cr.cyclists_killed), description: cyclists killed}
-    motorists_injured: {fact: crashes, sql: SUM(cr.motorists_injured), description: drivers and passengers injured}
-    motorists_killed: {fact: crashes, sql: SUM(cr.motorists_killed), description: drivers and passengers killed}
+    people_injured: {fact: crashes, sql: SUM(cr.persons_injured), description: people injured in crashes (all road users), implies: {injury_status: Injured}}
+    people_killed: {fact: crashes, sql: SUM(cr.persons_killed), description: people killed in crashes (all road users), implies: {injury_status: Killed}}
+    pedestrians_injured: {fact: crashes, sql: SUM(cr.pedestrians_injured), description: pedestrians injured, implies: {injury_status: Injured, person_type: Pedestrian}}
+    pedestrians_killed: {fact: crashes, sql: SUM(cr.pedestrians_killed), description: pedestrians killed, implies: {injury_status: Killed, person_type: Pedestrian}}
+    cyclists_injured: {fact: crashes, sql: SUM(cr.cyclists_injured), description: cyclists injured, implies: {injury_status: Injured, person_type: Bicyclist}}
+    cyclists_killed: {fact: crashes, sql: SUM(cr.cyclists_killed), description: cyclists killed, implies: {injury_status: Killed, person_type: Bicyclist}}
+    motorists_injured: {fact: crashes, sql: SUM(cr.motorists_injured), description: drivers and passengers injured, implies: {injury_status: Injured, person_type: Occupant}}
+    motorists_killed: {fact: crashes, sql: SUM(cr.motorists_killed), description: drivers and passengers killed, implies: {injury_status: Killed, person_type: Occupant}}
     vehicles_involved: {fact: vehicles, sql: COUNT(*), description: vehicles involved in crashes}
     people_involved: {fact: people, sql: COUNT(*), description: 'people involved in crashes, hurt or not'}
     avg_age_involved: {fact: people, sql: AVG(cp.age), additive: false, description: average age of people involved in crashes}
     restaurant_count: {fact: restaurants, sql: COUNT(*), description: number of restaurants}
     inspection_count: {fact: inspections, sql: COUNT(*), description: number of restaurant inspections}
-    avg_inspection_score: {fact: inspections, sql: AVG(ri.score), additive: false, description: 'average restaurant inspection score; LOWER is better, so best = asc'}
+    avg_inspection_score: {fact: inspections, sql: AVG(ri.score), additive: false, description: 'average restaurant inspection score, for an average, a typical score or comparing groups such as cuisines; LOWER is better, so best = asc'}
+    worst_inspection_score: {fact: inspections, sql: MAX(ri.score), additive: false, description: 'highest score of any single inspection; HIGHER is worse, so "who got the worst score" = desc'}
     health_violation_count: {fact: health_violations, sql: COUNT(*), description: health code violations cited in restaurant inspections}
     housing_violation_count: {fact: housing_violations, sql: COUNT(*), description: number of housing code violations}
     housing_complaint_count: {fact: housing_complaints, sql: COUNT(*), description: number of housing (tenant) complaints}

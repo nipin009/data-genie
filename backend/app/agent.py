@@ -23,7 +23,7 @@ from .label_check import mislabelled
 from .logging_config import log, redact
 from .result_compare import results_match
 from .trace import current_trace
-from .value_index import STRAY
+from .value_index import LEFT_OUT, STRAY
 
 MAX_QUERIES_PER_STEP = 3
 SHOWN_ROWS = 60
@@ -233,6 +233,19 @@ def combined_by_eye(answer: str, chosen: Tried, tried: List[Tried]) -> Optional[
     return None
 
 
+_YEAR = re.compile(r"(?<![\d.,-])(20\d\d)(?![\d.,]\d)\b")
+
+
+def unlimited_years(question: str, tried: Tried) -> List[str]:
+    """Years the question names that neither the query nor the periods in its result stick to."""
+    named = set(_YEAR.findall(question))
+    if not named or any(y in tried.sql for y in named):
+        return []
+    shown = {m for row in tried.result.get("rows") or [] for v in row.values()
+             for m in re.findall(r"^(20\d\d)(?:-\d\d-\d\d.*)?$", str(v))}
+    return [] if shown and shown <= named else sorted(named)
+
+
 def _notify(note: str) -> None:
     trace = current_trace()
     if trace is not None and note:
@@ -274,6 +287,7 @@ def investigate(question: str, context: str, run: Callable[[str, int], Tried], l
             return out
         log_lines.append(render_result(draft))
     sent_back, compared, broad, split, late, recounts = False, False, False, False, False, 0
+    listed = dated = False
     for turn in range(1, limit + 1):
         left = _remaining()
         if left is not None and left < 8 and _best(out.tried):
@@ -287,7 +301,8 @@ def investigate(question: str, context: str, run: Callable[[str, int], Tried], l
         try:
             step = ask(system, user)
         except GuardrailError as error:
-            if _best(out.tried):
+            best = _best(out.tried)
+            if best and best.result.get("rows"):  # an empty draft nobody looked at is no answer: say "busy" instead
                 log.info("agent: model unavailable (%s); using the last good query", error.code)
                 return _cut_short(out)
             raise
@@ -337,6 +352,20 @@ def investigate(question: str, context: str, run: Callable[[str, int], Tried], l
                 broad = True
                 log_lines.append(f"Not accepted yet: QUERY {chosen.number} counts things nobody asked for. {' '.join(stray)[:600]} "
                                  "Your next action must be query: name the exact values you mean with = or IN.")
+                continue
+            missed = [n for n in chosen.notes if n.startswith(LEFT_OUT)]
+            if missed and not listed and not last:
+                listed = True
+                log_lines.append(f"Not accepted yet. {' '.join(missed)[:900]} If some of these are meant too, run QUERY "
+                                 f"{chosen.number} again with them; if you left them all out on purpose, answer again and "
+                                 "say so in assumptions.")
+                continue
+            years = [] if dated or last else unlimited_years(question, chosen)
+            if years:
+                dated = True
+                log_lines.append(f"Not accepted yet: the question names {', '.join(years)}, but QUERY {chosen.number} is not "
+                                 "limited to that, so the person would see other periods too. Your next action must be query: "
+                                 "the same with the exact period asked for (months included).")
                 continue
             other = None if compared or last else combined_by_eye(text, chosen, out.tried)
             if other is not None:
