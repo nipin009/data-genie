@@ -10,9 +10,9 @@
 ![Next.js 14](https://img.shields.io/badge/Next.js-14-000000?logo=nextdotjs&logoColor=white)
 ![PostgreSQL 16](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
 
-<a href="docs/demo/demo.mp4"><img src="docs/images/demo-preview.webp" alt="Data Genie demo: questions about New York City and their answers" width="840"></a>
+<a href="https://cdn.jsdelivr.net/gh/nipin009/data-genie@main/docs/demo/demo.mp4"><img src="docs/images/demo-preview.webp" alt="Data Genie demo: questions about New York City and their answers" width="840"></a>
 
-**[▶ Watch the full demo with sound (2 min 10 s)](docs/demo/demo.mp4)**
+**[▶ Watch the full demo with sound (2 min 10 s)](https://cdn.jsdelivr.net/gh/nipin009/data-genie@main/docs/demo/demo.mp4)**
 
 [Features](#features) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Safety](#safety) · [Documentation](#documentation)
 
@@ -113,7 +113,7 @@ Open <http://localhost:3000> and ask something. For Docker, single sign-on and p
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TD
     Q([Question]) --> C{Understand}
     C -->|ambiguous| A[Ask back]
     C -->|unrelated or unsupported| D[Explain why not]
