@@ -10,7 +10,7 @@ so nothing is downloaded but the DuckDB extension.
     createdb -h /tmp tpcds
     python -m scripts.load_tpcds --sf 1 --database-url "postgresql://$USER@/tpcds?host=/tmp"
 
-Then point the app at it (see README, "Dataset"):
+Then point the app at it (see docs/DATASETS.md):
     DATABASE_URL=postgresql+psycopg2://$USER@/tpcds?host=/tmp
     TABLE_PREFIX=
     SEMANTIC_LAYER_PATH=backend/semantic/tpcds.yaml
