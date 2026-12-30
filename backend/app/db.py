@@ -302,7 +302,7 @@ def execute_readonly_sql(
                     rows.append(dict(r._mapping))
                 except Exception:
                     rows.append({c: v for c, v in zip(cols, r)})
-            safe_rows = [_json_safe_row(r) for r in rows]
+            safe_rows = [_json_safe_row(r) for r in _plain_days(rows)]
             out = {"columns": cols, "rows": safe_rows, "row_count": len(safe_rows), "truncated": truncated}
             if plan:
                 out["plan"] = plan
@@ -316,6 +316,17 @@ def execute_readonly_sql(
                     if not running:
                         _active_backends.pop(request_id, None)
         slots.release()
+
+
+def _plain_days(rows: list) -> list:
+    """A time column that is always midnight holds days ("2026-01-05T00:00:00-05:00", from DATE_TRUNC): show the day."""
+    import datetime
+    for column in rows[0] if rows else ():
+        values = [r[column] for r in rows if r[column] is not None]
+        if values and all(isinstance(v, datetime.datetime) and v.time() == datetime.time() for v in values):
+            for r in rows:
+                r[column] = r[column].date() if r[column] is not None else None
+    return rows
 
 
 def _json_safe_row(row: Dict[str, Any]) -> Dict[str, Any]:

@@ -110,6 +110,7 @@ class SemanticLayer:
     # Phrases that sound personal but are public in this dataset ("zip code" of a
     # city complaint), so the personal-data request check ignores them.
     public_terms: Tuple[str, ...] = ()
+    public_unless_personal: Tuple[str, ...] = ()  # public for places, personal when the question is about someone
     # Everyday column names -> table.column they join to, for tables people create.
     join_names: Dict[str, str] = field(default_factory=dict)
     # Enforced rules: when a question matches ``when``, the SQL must match
@@ -363,6 +364,7 @@ def parse(raw: dict, digest: str = "") -> SemanticLayer:
                   for e in (raw.get("examples") or []) if e.get("question") and e.get("sql")],
         guidance=_tuple(raw.get("guidance")),
         public_terms=tuple(t.lower() for t in _tuple(raw.get("public_terms"))), join_names=join_names,
+        public_unless_personal=tuple(t.lower() for t in _tuple(raw.get("public_unless_personal"))),
         checks=_checks(raw.get("checks")),
         model=_model(raw.get("semantic_model"), tables),
     )

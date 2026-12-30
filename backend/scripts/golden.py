@@ -239,6 +239,7 @@ def prepare_environment(provider: Optional[str] = None, use_cache: bool = False)
     if not use_cache:
         os.environ["SQL_CACHE_SIZE"] = "0"
         os.environ["RESULT_CACHE_SIZE"] = "0"
+    os.environ["GEMINI_FALLBACK_MODEL"] = ""  # a score belongs to one model
     get_settings.cache_clear()
     settings = get_settings()
     uses_gemini = (provider or getattr(settings, "LLM_PROVIDER", "")) == "gemini"

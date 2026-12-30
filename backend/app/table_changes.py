@@ -193,6 +193,11 @@ def is_request(question: str, snap, previous: Optional[Dict[str, Any]]) -> bool:
                 or _dataset_tables(question, snap))
 
 
+def is_command(question: str) -> bool:
+    """Worded as an instruction ("delete ..."), not as a question that uses such a word."""
+    return bool(_COMMAND.match(question))
+
+
 def _mine() -> List[ut.UserTable]:
     return ut.all_tables()
 
@@ -246,7 +251,9 @@ def respond(question: str, history: Optional[List[Dict[str, Any]]], snap, princi
         if dataset and not _CREATE.search(question) and not ut.names_created_table(question):
             # A plain command on city data is refused at once. "By how much did crashes change?" only sounds
             # like one: whoever reads the question next (the classifier) decides what it means.
-            return _read_only(dataset) if asked_for or _COMMAND.match(question) else None
+            # Right after an answer, "remove the crashes column" may be about that answer: the classifier decides.
+            after_answer = any((t.get("metadata") or {}).get("sql") for t in (history or [])[-1:])
+            return _read_only(dataset) if asked_for or _COMMAND.match(question) and not after_answer else None
     try:
         plan = _plan(question, history, previous, snap)
     except Exception:

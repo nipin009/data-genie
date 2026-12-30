@@ -5,7 +5,7 @@
 #
 # column_policy: catalog -> only the columns listed below are visible to the agent.
 # Use with: DATABASE_URL=.../nyc  TABLE_PREFIX=  SEMANTIC_LAYER_PATH=backend/semantic/nyc.yaml
-version: 2026-12-27.2
+version: 2026-12-30.1
 domain:
   name: Data Genie
   subject: New York City data (311 requests, crashes, restaurants, housing and permits)
@@ -31,6 +31,10 @@ public_terms:
 - building address
 - addresses of buildings
 - restaurant address
+# Fine for a building or a restaurant, refused when the question is about a person.
+public_unless_personal:
+- street address
+- address
 # Everyday column names in tables people create -> what they join to.
 join_names:
   borough: boroughs.borough_name
@@ -55,8 +59,10 @@ guidance:
 - '311: open means closed_at IS NULL, closed means closed_at IS NOT NULL. Time to close is resolution_hours (hours; divide by 24 for days); it is NULL while open.'
 - 'Crashes: one row per collision in crashes with counts of people hurt and killed. Sum those counts there; never sum them after joining crash_vehicles or crash_people,
   which have several rows per crash.'
-- 'Crash causes: crashes.primary_factor; leave out ''Does Not Apply'', ''Other Vehicular'' and ''Unknown'' when ranking causes only if the question asks for known causes.'
-- 'Restaurant inspections: a LOWER score is better (0 = no violation points; 0-13 is grade A, 14-27 B, 28 or more C). score is NULL for some visits.
+- 'Crash causes: crashes.primary_factor. ''Does Not Apply'', ''Other Vehicular'', ''Unknown'' and NULL mean that no cause was recorded (more than half of all crashes): they are never
+  a cause, so leave them out when naming or ranking causes, and say that many crashes have none recorded.'
+- 'Other columns use such fillers too (Does Not Apply, Unknown, Not Applicable, Unspecified, None): they mean nothing was recorded, so never name one as the top answer.'
+- 'Restaurant inspections: a LOWER score is better (0 = no violation points; 0-13 is grade A, 14-27 B, 28 or more C). score is NULL for some visits. "Got the worst (or best) score" is about one inspection: rank single scores and show the date; average only when an average, a typical score or a group such as a cuisine is asked for.
   Letter grades are A, B and C; N = not yet graded, Z and P = grade pending.'
 - 'Housing violation classes: A = non-hazardous, B = hazardous, C = immediately hazardous, I = information order. violation_status is Open or Close.'
 - 'housing_complaints are calls about a building; each has one or more housing_problems (category, urgency). Count problems for kinds of problem and complaints for number of complaints.'
@@ -69,6 +75,9 @@ guidance:
 - 'A question for the single highest or lowest ("which borough had the most ...") returns one row: ORDER BY and LIMIT 1.'
 - 'Never join two event tables in one FROM through a shared dimension (borough, date, zip): rows multiply and totals inflate. Aggregate each in its own subquery, then join the
   subqueries on the shared key.'
+- 'Neighborhood names exist only for buildings (housing data) and permits. 311 requests, crashes and restaurants have a zip_code, and one zip code covers several
+  neighborhoods: joining them to buildings by zip counts every row several times. Compare by zip_code or borough instead, or give each zip its main neighborhood
+  (the one with most buildings, ROW_NUMBER() ... = 1) and say in the answer that this is approximate.'
 - 'A share or percentage is part / whole of the same measure over the same period; "as a percentage" multiplies by 100. Growth % is (new - old) * 100.0 / old.'
 
 # Enforced rules (verified on every generated query; a violation goes back to the model for repair).
@@ -511,7 +520,7 @@ semantic_model:
     council_district: {role: request, column: council_district, type: int, description: city council district of a 311 request}
     police_precinct: {role: request, column: police_precinct, type: int, description: police precinct of a 311 request}
     crash_hour: {role: crash, column: crash_hour, type: int, description: 'hour of the crash, 0-23'}
-    crash_cause: {role: crash, column: primary_factor, description: main contributing factor of the crash}
+    crash_cause: {role: crash, column: primary_factor, blank: [Does Not Apply, Other Vehicular, Unknown], description: main contributing factor of the crash}
     crash_street: {role: crash, column: on_street, description: street of the crash}
     vehicle_type: {role: vehicle, column: vehicle_type, description: type of vehicle in a crash}
     vehicle_make: {role: vehicle, column: vehicle_make, description: maker code of a vehicle in a crash}

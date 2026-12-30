@@ -179,3 +179,18 @@ def test_kinds_of_work_are_a_governed_dimension(layer):
     sql = compile_plan(layer.model, ModelPlan(compilable=True, measures=["permits_by_work_type"], group_by=["work_type"], top_n=3)).sql
     assert "permit_work_types" in sql and "work_type" in sql and "LIMIT 3" in sql
     assert not layer.model.supports("permit_count", "work_type")
+
+
+def test_conditions_on_describing_tables_are_not_fanout(layer, ddl):
+    _, edges = ddl
+    facts = {f.table for f in layer.model.facts.values()}
+    describing = {r.table for f in layer.model.facts.values() for r in f.roles.values()} - facts
+    assert {"calendar", "boroughs", "complaint_types"} <= describing and "restaurants" not in describing
+
+    def fan(sql):
+        return check_fanout(sqlglot.parse_one(sql, read="postgres"), edges, describing)
+    joined = "FROM service_requests s JOIN boroughs b ON b.borough_id = s.borough_id"
+    assert fan(f"SELECT COUNT(CASE WHEN b.borough_name = 'Queens' THEN 1 END) {joined}") is None
+    assert fan(f"SELECT SUM(CASE WHEN b.borough_name = 'Queens' THEN b.population_2020 END) {joined}")
+    assert fan("SELECT COUNT(CASE WHEN r.cuisine = 'Pizza' THEN 1 END) FROM restaurants r "
+               "JOIN restaurant_inspections i ON i.restaurant_id = r.restaurant_id")

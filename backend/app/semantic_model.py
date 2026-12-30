@@ -68,6 +68,7 @@ class Dimension:
     type: str = "text"
     description: str = ""
     table: str = ""  # logical table holding the columns: the role's table, or the last hop's
+    blank: Tuple[str, ...] = ()  # stored values that mean "not recorded" ("Does Not Apply"): never ranked
 
 
 @dataclass(frozen=True)
@@ -159,7 +160,7 @@ def parse_model(raw: Optional[dict], columns: Dict[str, Sequence[str]]) -> Optio
     for name, body in (raw.get("dimensions") or {}).items():
         body = body or {}
         where = f"semantic_model.dimensions.{name}"
-        _keys(where, body, {"role", "column", "columns", "key", "hops", "type", "description"})
+        _keys(where, body, {"role", "column", "columns", "key", "hops", "type", "description", "blank"})
         role = str(body.get("role") or "")
         if role not in role_targets:
             raise ModelError(f"{where}: no fact has the role {role!r}")
@@ -180,7 +181,8 @@ def parse_model(raw: Optional[dict], columns: Dict[str, Sequence[str]]) -> Optio
         if kind not in _TYPES:
             raise ModelError(f"{where}: type must be one of {sorted(_TYPES)}")
         dimensions[str(name)] = Dimension(str(name), role, cols, key, tuple(hops), kind,
-                                          str(body.get("description") or ""), table)
+                                          str(body.get("description") or ""), table,
+                                          tuple(str(b) for b in body.get("blank") or ()))
 
     measures: Dict[str, Measure] = {}
     for name, body in (raw.get("measures") or {}).items():
@@ -335,6 +337,8 @@ def _block(fact: Fact, physical, measures: List[Tuple[str, str]], dims: List[Dim
         if ranking:
             where.extend([f"{alias}.{dim.key} IS NOT NULL"] if dim.key else
                          [f"{alias}.{col} IS NOT NULL" for col in dim.columns])
+            if dim.blank and len(dim.columns) == 1:
+                where.append(f"{alias}.{dim.columns[0]} NOT IN ({', '.join(_literal(dim, b) for b in dim.blank)})")
     for dim, op, values in filters:
         if len(dim.columns) != 1:
             raise NotCompilable(f"{dim.name} cannot be filtered on")

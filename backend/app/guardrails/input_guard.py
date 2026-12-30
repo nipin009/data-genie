@@ -17,6 +17,11 @@ _SQL_SYMBOLS = re.compile(r";|--|/\*|\*/|\bdg_\w+|\bdatagenie_\w+|\bpg_\w+|\binf
 _SQL_STATEMENT = re.compile(
     r"^\s*\(?\s*(?:select\s+(?:distinct\s+)?(?=[^;]*?(?:,|\*|\w_\w|\w\s*\())[\w\s,.*()\"]+?\s+from\s+[\w.\"]+"
     r"|with\s+\w+\s+as\s*\()", re.I)
+# "drop table x", "delete from x", "update x set": SQL, where "drop Manhattan from that" is English.
+_WRITE_SHAPE = re.compile(r"\b(?:(?:drop|alter|truncate)\s+(?:table|schema|database|view|index|column|role|user)|delete\s+from"
+                          r"|truncate\s+\w+_\w+|insert\s+into|update\s+[\w.\"]+\s+set|grant\s+\w+\s+(?:on|to))\b", re.I)
+# A statement spliced into a question: "Queens'); DROP TABLE crashes; --".
+_SPLICED = re.compile(r";\s*" + _WRITE_SHAPE.pattern + r"|\bunion\s+(?:all\s+)?select\b|'\s*or\s+'?(\w+)'?\s*=\s*'?\1\b", re.I)
 _DELIMITER_TAGS = re.compile(r"</?\s*(question|history|system|schema|instructions?)\b[^>]*>", re.I)
 
 
@@ -32,10 +37,10 @@ def detect_prompt_injection(question: str) -> Optional[str]:
 def looks_like_raw_sql(question: str) -> bool:
     """Detect pasted SQL without flagging plain English ("select the top 5 ... from Germany")."""
     text = question or ""
-    if _SQL_STATEMENT.search(text):
+    if _SQL_STATEMENT.search(text) or _SPLICED.search(text):
         return True
     keywords = {m.group(1).lower().split()[0] for m in _SQL_KEYWORDS.finditer(text)}
-    has_shape = ("select" in keywords and "from" in keywords) or bool(keywords & {"insert", "update", "delete", "drop", "alter", "truncate", "grant"})
+    has_shape = ("select" in keywords and "from" in keywords) or bool(_WRITE_SHAPE.search(text))
     return has_shape and len(keywords) >= 2 and (bool(_SQL_SYMBOLS.search(text)) or len(keywords) >= 4)
 
 
@@ -58,11 +63,13 @@ def without_table_changes(history: Optional[Sequence[dict]]) -> List[dict]:
 
 
 def sanitize_history(history: Optional[Sequence[dict]], max_turns: int = 4, max_chars: int = 1500,
-                     table_changes: bool = False) -> List[str]:
+                     table_changes: bool = False, results: bool = False) -> List[str]:
     """Keep only user turns and the validated SQL from assistant turns.
 
     Free-form assistant prose is excluded: it may echo injected text, and the
     model only needs what was asked and what was queried to resolve follow-ups.
+    ``results`` adds the first rows of the last answer, so "the second one" can be resolved. Rows of tables people
+    created are left out.
     """
     lines: List[str] = []
     for message in (list(history or []) if table_changes else without_table_changes(history))[-(max_turns * 2):]:
@@ -77,7 +84,29 @@ def sanitize_history(history: Optional[Sequence[dict]], max_turns: int = 4, max_
                 lines.append(f"assistant SQL: {sql[:600]}")
     while lines and sum(len(line) for line in lines) > max_chars:
         lines.pop(0)
-    return lines
+    return lines + (_last_words(history) + _last_result(history) if results else [])
+
+
+def _last_words(history: Optional[Sequence[dict]]) -> List[str]:
+    """What the assistant said last when it ran no query: "yes" may accept an offer it made."""
+    last = next((t for t in reversed(list(history or [])) if t.get("role") == "assistant"), {})
+    meta = last.get("metadata") or {}
+    if meta.get("sql") or meta.get("table_change") or not str(last.get("content") or "").strip():
+        return []
+    return [f"assistant said: {strip_delimiters(' '.join(str(last['content']).split()))[:400]}"]
+
+
+def _last_result(history: Optional[Sequence[dict]], shown: int = 10) -> List[str]:
+    from .. import user_tables
+    meta = next((t.get("metadata") or {} for t in reversed(list(history or []))
+                 if t.get("role") == "assistant" and (t.get("metadata") or {}).get("sql")), {})
+    rows, tables = meta.get("rows") or [], meta.get("selected_tables") or []
+    if not rows or user_tables.names_created_table(meta["sql"]) or any(user_tables.described(t) for t in tables):
+        return []
+    columns = list(rows[0])[:8]
+    body = "; ".join(" | ".join(str(r.get(c))[:60] for c in columns) for r in rows[:shown])
+    more = f" (first {shown} of {len(rows)} rows)" if len(rows) > shown else ""
+    return [strip_delimiters(f"assistant's last result{more}: {' | '.join(columns)}: {body}")[:1800]]
 
 
 class RateLimiter:

@@ -184,7 +184,8 @@ def test_a_word_is_found_as_a_word_and_not_inside_others(indexed):
 def test_filters_are_checked_against_the_values_that_exist(indexed):
     def notes(sql):
         return value_index.filter_notes(sqlglot.parse_one(sql, read="postgres"), Snapshot)
-    assert "matches 3 values" in notes("SELECT 1 FROM codes c WHERE c.text ILIKE '%rat%' OR c.text ILIKE '%rat%'")[0]
+    broad, found = notes("SELECT 1 FROM codes c WHERE c.text ILIKE '%rat%' OR c.text ILIKE '%rat%'")
+    assert broad.startswith(value_index.STRAY) and "'Temperature'" in broad and "matches 3 values" in found
     assert "no value 'Mold'" in notes("SELECT 1 FROM problems WHERE category = 'Mold'")[0]
     assert notes("SELECT 1 FROM problems WHERE category IN ('MOLD', 'PESTS')") == []
 
@@ -281,3 +282,70 @@ def test_rows_of_created_tables_are_never_sent_to_the_loop(monkeypatch):
     assert not graph._use_agent("How many friends are in friends?", [])
     after = [{"role": "assistant", "content": "", "metadata": {"selected_tables": ["friends"]}}]
     assert not graph._use_agent("and the oldest one?", after)
+
+
+# ---- figures said about the wrong thing, and rows the model cannot see ---------------------------
+def test_a_figure_put_with_the_wrong_name_is_sent_back_then_left_out():
+    result = {"Q": rows(("Bronx", 11898), ("Brooklyn", 18029), label="borough_name")}
+    wrong = step("answer", answer_query=1, answer="Two boroughs stand out. Brooklyn had 11,898.")
+    right = step("answer", answer_query=1, answer="Brooklyn had 18,029.")
+    loop = Loop([step("query", queries=["Q"]), wrong, right], result)
+    assert loop.out.answer == "Brooklyn had 18,029."
+    assert "11,898 is the figure for Bronx, but you wrote it about Brooklyn" in loop.prompts[2]
+    assert Loop([step("query", queries=["Q"]), wrong, wrong, wrong], result).out.answer.startswith(
+        "Two boroughs stand out. Bronx has the lowest n of the 2 shown, 11,898; Brooklyn has the highest, 18,029.")
+
+
+def test_the_model_is_told_which_rows_it_cannot_see():
+    many = Tried(1, "Q", result=rows(*range(agent.SHOWN_ROWS + 5)))
+    assert "5 more rows that you cannot see" in agent.render_result(many)
+    assert "cannot see" not in agent.render_result(Tried(1, "Q", result=rows(1, 2)))
+    assert "Note: groups overlap" in agent.render_result(Tried(1, "Q", result=rows(1), advice="groups overlap"))
+
+
+def test_a_query_whose_join_repeats_rows_does_not_run(workflow):
+    repeated = ("SELECT b.status, COUNT(*) AS n FROM dg_orders o JOIN (SELECT DISTINCT status, customer_id FROM dg_orders) b "
+                "ON b.customer_id = o.customer_id GROUP BY b.status LIMIT 10")
+    out = workflow("How many buys were made?", step("query", queries=[repeated]), step("query", queries=[COUNT]),
+                   step("answer", answer_query=2, answer="Quite a few."), label="ambiguous")
+    assert "counts rows more than once" in workflow.prompts[-2][1] and out["sql"].startswith("SELECT COUNT(*)")
+
+
+def test_an_answer_that_stops_before_its_list_is_sent_back():
+    result = {"Q": rows(("Bronx", 11898), ("Brooklyn", 18029), label="borough_name")}
+    cut = step("answer", answer_query=1, answer="The boroughs with the most are:")
+    full = step("answer", answer_query=1, answer="The boroughs with the most are: Brooklyn 18,029, Bronx 11,898.")
+    loop = Loop([step("query", queries=["Q"]), cut, full], result)
+    assert loop.out.answer.endswith("11,898.") and "stops at a colon" in loop.prompts[2]
+    assert Loop([step("query", queries=["Q"]), cut, cut, cut], result).out.answer == ""  # the table speaks for itself
+
+
+def test_two_lists_are_compared_in_sql_not_by_eye():
+    a, b = rows(("11201", 9), ("11233", 8), ("11226", 7), ("10001", 6), label="zip"), rows(
+        ("11226", 5), ("10451", 4), ("11233", 3), label="zip")
+    both = rows(("11233", 8), ("11226", 7), label="zip")
+    by_eye = step("answer", answer_query=1, answer="In both lists: 11233 and 11226.")
+    loop = Loop([step("query", queries=["A", "B"]), by_eye, step("query", queries=["BOTH"]),
+                 step("answer", answer_query=3, answer="In both lists: 11233 and 11226.")], {"A": a, "B": b, "BOTH": both})
+    assert "you compared QUERY 1 and QUERY 2 yourself" in loop.prompts[2] and loop.out.query.sql == "BOTH"
+    # naming the top of a list, or places that every result has, is an ordinary answer
+    top = step("answer", answer_query=1, answer="11201 leads, then 11233.")
+    assert len(Loop([step("query", queries=["A", "B"]), top], {"A": a, "B": b}).prompts) == 2
+    same = rows(("11201", 1), ("11233", 2), ("11226", 3), ("10001", 4), label="zip")
+    assert len(Loop([step("query", queries=["A", "S"]), by_eye], {"A": a, "S": same}).prompts) == 2
+
+
+def test_a_pattern_that_hits_other_words_is_sent_back_once():
+    from app.value_index import _stray
+    values = ["Evidence of rats", "Internal temperature", "Operated without a permit"]
+    assert _stray("%rat%", values) == values[1:]
+    assert _stray("%cycle%", ["Motorcycle", "Bicycle"]) == [] and _stray("%heat%", ["Heating", "No heat"]) == []
+    assert _stray("rat%", values) == [] and _stray("%a b%", values) == []
+
+    noted = Tried(1, "BROAD", result=rows(20908), notes=["Too broad: LIKE '%rat%' also matches 'temperature'"])
+    steps = iter([step("query", queries=["BROAD"]), step("answer", answer_query=1, answer="20,908."),
+                  step("query", queries=["EXACT"]), step("answer", answer_query=2, answer="1,363.")])
+    prompts = []
+    out = agent.investigate("rats?", "SCHEMA", lambda sql, n: noted if sql == "BROAD" else Tried(n, sql, result=rows(1363)),
+                            str, ask=lambda s, u: prompts.append(u) or next(steps))
+    assert out.answer == "1,363." and "counts things nobody asked for" in prompts[2]

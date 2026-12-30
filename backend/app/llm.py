@@ -221,6 +221,9 @@ def _routes(model: Optional[str]) -> List[Tuple[str, str, str]]:
     else:
         primary = ("ollama", settings.LLM_BASE_URL.rstrip("/"), model or settings.LLM_MODEL)
     routes = [primary]
+    backup = getattr(settings, "GEMINI_FALLBACK_MODEL", "") if primary[0] == "gemini" else ""
+    if backup and backup != primary[2]:
+        routes.append((*primary[:2], backup))
     fallback_model = getattr(settings, "LLM_FALLBACK_MODEL", "")
     if fallback_model:
         fallback = ("ollama", (getattr(settings, "LLM_FALLBACK_BASE_URL", "") or settings.LLM_BASE_URL).rstrip("/"),
@@ -274,12 +277,13 @@ def _local_pace(key: str, per_minute: int) -> Tuple[bool, float]:
         return False, (1.0 - tokens) / rate
 
 
-def _gemini_pace(model: str, budget) -> None:
+def _gemini_pace(model: str, budget, patient: bool = True) -> None:
     """Client-side pacing for a hosted key with a per-minute quota (GEMINI_REQUESTS_PER_MINUTE).
 
     Free-tier keys allow ~15 requests per minute; one question takes 2-3 calls.
     Waiting for a slot within the request's time budget is better than a 429
     and an open circuit breaker. Shared across workers through Redis when set.
+    ``patient=False``: another model can take the call, so a long wait is not worth it.
     """
     per_minute = int(getattr(get_settings(), "GEMINI_REQUESTS_PER_MINUTE", 0) or 0)
     if per_minute <= 0:
@@ -291,7 +295,7 @@ def _gemini_pace(model: str, budget) -> None:
         if allowed:
             return
         remaining = budget()
-        if wait > remaining - 5.0:
+        if wait > (remaining - 5.0 if patient else 2.0):
             raise GuardrailError("llm_busy", "The hosted model's per-minute request quota is used up.")
         trace = current_trace()
         if trace is not None:
@@ -338,7 +342,9 @@ def _retry_delay(response) -> Optional[float]:
 
 
 def _gemini_call(base_url: str, model: str, system: str, user: str, response_schema: Optional[dict],
-                 max_tokens: Optional[int], stop: Optional[List[str]], timeout: float) -> Tuple[str, int, int]:
+                 max_tokens: Optional[int], stop: Optional[List[str]], timeout: float,
+                 patient: bool = True) -> Tuple[str, int, int]:
+    """``patient=False``: another model stands by, so do not wait or ask twice when this one is in trouble."""
     settings = get_settings()
     config: Dict[str, Any] = {}
     if max_tokens:
@@ -366,6 +372,8 @@ def _gemini_call(base_url: str, model: str, system: str, user: str, response_sch
         # Answers normally take a few seconds, but now and then a call hangs: give up on it early and ask once more.
         response = _http().post(url, json=payload, timeout=timeout * 0.4, headers=headers)
     except httpx.ReadTimeout:
+        if not patient:
+            raise
         log.warning("gemini call hung for %.0fs; asking once more", timeout * 0.4)
         response = _http().post(url, json=payload, timeout=max(1.0, timeout - (time.monotonic() - started)), headers=headers)
     if response.status_code == 429:
@@ -375,11 +383,17 @@ def _gemini_call(base_url: str, model: str, system: str, user: str, response_sch
         log.warning("gemini 429: quota %s, retry in %ss", _quota_name(response), wait)
         budget = min(float(getattr(settings, "GEMINI_RATE_LIMIT_WAIT_SECONDS", 30.0)),
                      timeout - (time.monotonic() - started) - 5.0)
-        if wait is not None and 0 < wait <= budget:
+        if wait is not None and 0 < wait <= (budget if patient else 1.0):
             log.info("gemini rate limited; retrying in %.1fs", wait)
             time.sleep(wait)
             response = _http().post(url, json=payload, headers=headers,
                                     timeout=max(5.0, timeout - (time.monotonic() - started)))
+    if response.status_code >= 500 and patient and timeout - (time.monotonic() - started) > 6.0:
+        # "Overloaded" usually passes within seconds.
+        log.warning("gemini HTTP %s; asking once more", response.status_code)
+        time.sleep(2.0)
+        response = _http().post(url, json=payload, headers=headers,
+                                timeout=max(3.0, timeout - (time.monotonic() - started)))
     response.raise_for_status()
     data = response.json()
     candidates = data.get("candidates") or []
@@ -423,14 +437,22 @@ def _interaction(system: str, user: str, response_schema: Optional[dict] = None,
         return limit
 
     last_error: Exception = GuardrailError("llm_unavailable", "Every model route has an open circuit breaker.")
-    for kind, base_url, route_model in _routes(model):
+    routes = _routes(model)
+    if len(routes) > 1 and routes[1][0] == "gemini":
+        routes = routes * 2  # both busy at the same moment: once more, a little later
+    for i, (kind, base_url, route_model) in enumerate(routes):
+        if i == len(routes) // 2 and i > 1:
+            if budget() < 10.0 or getattr(last_error, "code", "llm_quota_exhausted") == "llm_quota_exhausted":
+                break
+            time.sleep(3.0)
+        last_route = not any(k == "gemini" and not _breaker(u, m).is_open for k, u, m in routes[i + 1:])
         breaker = _breaker(base_url, route_model)
-        if not breaker.allow():
+        if not breaker.allow() and not (i > 1 and i >= len(routes) // 2):  # the second round tries regardless
             log.warning("model route %s/%s skipped: circuit open", kind, route_model)
             continue
         if kind == "gemini":
             try:
-                _gemini_pace(route_model, budget)
+                _gemini_pace(route_model, budget, patient=last_route)
             except GuardrailError as exc:
                 last_error = exc
                 continue
@@ -443,9 +465,12 @@ def _interaction(system: str, user: str, response_schema: Optional[dict] = None,
         tokens = (0, 0)
         try:
             text, prompt_tokens, output_tokens = _CALLERS[kind](
-                base_url, route_model, system, user, response_schema, max_tokens, stop, timeout)
+                base_url, route_model, system, user, response_schema, max_tokens, stop, timeout,
+                **({"patient": False} if kind == "gemini" and not last_route else {}))
             tokens = (prompt_tokens, output_tokens)
             breaker.success()
+            if trace is not None and kind == "gemini":
+                trace.model = route_model
             return text
         except httpx.TimeoutException as exc:
             breaker.failure()
@@ -507,10 +532,10 @@ def delimited(tag: str, text: str) -> str:
     return f"<{tag}>\n{strip_delimiters(text)}\n</{tag}>"
 
 
-def history_block(history: Optional[List[dict]], table_changes: bool = False) -> str:
+def history_block(history: Optional[List[dict]], table_changes: bool = False, results: bool = False) -> str:
     settings = get_settings()
     lines = sanitize_history(history, settings.HISTORY_MAX_TURNS, settings.HISTORY_MAX_CHARS,
-                             table_changes=table_changes)
+                             table_changes=table_changes, results=results)
     return "\n".join(lines) if lines else "(none)"
 
 

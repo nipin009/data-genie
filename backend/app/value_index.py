@@ -219,6 +219,41 @@ def for_question(question: str, snapshot, max_lines: int = 14) -> str:
     return "\n".join(out)
 
 
+STRAY = "Too broad:"  # starts a note that must be dealt with before answering
+
+
+def _stray(pattern: str, hits: List[str]) -> List[str]:
+    """Values caught by accident: LIKE '%rat%' wants rats and also finds "temperature".
+
+    Only when other values do have a word that starts that way; '%cycle%' for Motorcycle and Bicycle is meant.
+    """
+    word = pattern.strip("%")
+    if not re.fullmatch(r"[A-Za-z]{2,}", word) or not pattern.startswith("%"):
+        return []
+    inside = [v for v in hits if not re.search(r"(?<![A-Za-z])" + word, v, re.I)]
+    return inside if len(inside) < len(hits) else []
+
+
+def _left_out(listed: List[str], values: Dict[str, int], any_case: bool) -> Tuple[str, List[str]]:
+    """The word a hand-written list of spellings has in common, and the values with that word it does not name."""
+    if len(listed) < 3:
+        return "", []
+    words = {w for v in listed for w in re.findall(r"[a-z]{3,}", v.lower())}
+    shared = [w for w in words if all(w in v.lower() for v in listed)]
+    if not shared:
+        return "", []
+    word = max(shared, key=len)
+    named = {v.lower() for v in listed} if any_case else set(listed)
+    missed = [v for v in values if word in v.lower() and (v.lower() if any_case else v) not in named]
+    return word, sorted(missed, key=lambda v: -values[v])
+
+
+def _around(value: str, pattern: str) -> str:
+    """The word that was hit, which says more than the start of a long text."""
+    found = re.search(r"[A-Za-z]*" + re.escape(pattern.strip("%")) + r"[A-Za-z]*", value, re.I)
+    return found.group(0) if found else _short(value)
+
+
 def filter_notes(tree: Optional[exp.Expression], snapshot) -> List[str]:
     """What each text filter of a query really matches: values that do not exist, and patterns that match too much."""
     if tree is None:
@@ -253,10 +288,20 @@ def filter_notes(tree: Optional[exp.Expression], snapshot) -> List[str]:
                                re.S | (re.I if isinstance(node, exp.ILike) or not isinstance(node.this, exp.Column) else 0))
             hits = sorted((v for v in values if regex.fullmatch(v)), key=lambda v: -values[v])
             shown = "; ".join(f"'{_short(v)}'" for v in hits[:8]) + (f"; and {len(hits) - 8} more" if len(hits) > 8 else "")
+            stray = _stray(pattern, hits)
+            if stray:
+                notes.append(f"{STRAY} {name} LIKE '{pattern}' also matches {len(stray)} value{'' if len(stray) == 1 else 's'} "
+                             "that only contain those letters inside another word: "
+                             + "; ".join(f"'{_around(v, pattern)}'" for v in stray[:4]))
             notes.append(f"{name} LIKE '{pattern}' matches {len(hits)} value{'' if len(hits) == 1 else 's'}"
                          + (f": {shown}" if hits else ""))
             continue
         wanted = [node.expression] if isinstance(node, exp.EQ) else list(node.expressions)
+        listed = [str(i.this) for i in wanted if isinstance(i, exp.Literal) and i.is_string]
+        word, missed = _left_out(listed, values, not isinstance(node.this, exp.Column))
+        if missed:
+            notes.append(f"{name}: your list leaves out {len(missed)} other value{'' if len(missed) == 1 else 's'} with "
+                         f"\"{word}\": {'; '.join(_short(v) for v in missed[:12])}. Add those that are meant too.")
         folded = {v.lower() for v in values} if not isinstance(node.this, exp.Column) else set(values)
         for item in wanted:
             if isinstance(item, exp.Literal) and item.is_string and str(item.this) not in folded:

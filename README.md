@@ -188,11 +188,22 @@ What makes it realistic:
     model accepts it if it covers the question or writes a better one.
   - Every query passes the same validation, fan-out, cost and privacy checks
     as before. Code also insists that an answer rests on a query that ran and
-    that every number in its text comes from the results. A refusal on
-    sensitive data ends the loop.
-  - Whether a question is clear, and whether the data covers it, is decided
-    in the loop, not by matching words. Injection, writes, raw SQL and
-    personal data are still refused by code first.
+    that every number in its text comes from the results, to the digits it is
+    written with, and is said about the row it belongs to
+    (`app/label_check.py`). A refusal on sensitive data ends the loop.
+  - Joins that would count a row more than once are sent back, including
+    `COUNT(*)`, subqueries and CTEs (`app/guardrails/cardinality.py`). Keys
+    decide; where they cannot, a small query asks the database.
+  - What a question means is decided by the model, not by matching words:
+    "biggest drop in crashes" is not a delete. It refuses only for a named
+    reason (changes data, personal data, the future), and rewrites a follow-up
+    or another language as one complete question first. Injection, raw SQL and
+    personal data are still refused by code before that, and every query is
+    validated as read-only whatever the model decided.
+  - Some data arrives days late. A query that reaches past the newest rows is
+    told so, and a missing day is never reported as 0.
+  - A filter that lists spellings by hand is told which similar values it
+    leaves out.
   - Rows of the queries it tries are sent to the model provider. Questions
     about tables people created keep the single-pass path below, so their
     rows are never sent.
@@ -353,6 +364,7 @@ python -m scripts.run_benchmark --suite golden        # results compared with re
 python -m scripts.run_benchmark --suite golden --provider gemini   # same set on another model
 python -m scripts.run_benchmark --suite golden --provider gemini --resume   # finish a run stopped by the quota
 python -m scripts.run_benchmark --suite golden --provider gemini --questions-file benchmark/everyday_nyc.yaml --split dev --max-requests 90   # everyday wording; --split heldout only for a final score
+python -m scripts.run_benchmark --suite golden --provider gemini --questions-file benchmark/hard_nyc.yaml --max-requests 65   # 12 hard ones: windows, CTEs, several event tables
 python -m scripts.compare_runs before.json after.json  # paired comparison of two golden runs
 python -m scripts.run_benchmark --suite redteam       # adversarial cases, must be 100%
 python -m scripts.release_gate                        # tests + red-team + golden thresholds; exit 0 = may ship
@@ -427,6 +439,7 @@ For reviewed cases, add a read-only `reference_sql` to a benchmark question to c
 | `SQL_CACHE_SIZE` / `RESULT_CACHE_TTL_SECONDS` / `SCHEMA_CACHE_TTL_SECONDS` | 1000 / 300 / 600 | Validated-SQL cache, result cache and schema refresh (0 disables) |
 | `MAX_SCHEMA_CONTEXT_CHARS` / `HISTORY_MAX_TURNS` | 6000 / 4 | Prompt size budgets |
 | `SEMANTIC_LAYER_PATH` / `SEMANTIC_STRICT` | `backend/semantic/default.yaml` / false | Per-deployment semantic layer (approved tables/columns, synonyms, metrics, examples); strict fails readiness on a layer/database mismatch (required in production). Use `backend/semantic/tpcds.yaml` for TPC-DS; the layer's name also picks the golden/red-team files |
+| `GEMINI_FALLBACK_MODEL` | `gemini-3.5-flash-lite` | Takes over when the main Gemini model is overloaded or out of quota (each model has its own). Empty = off; benchmarks switch it off so a score belongs to one model |
 | `GEMINI_REQUESTS_PER_MINUTE` / `GEMINI_RATE_LIMIT_WAIT_SECONDS` | 0 (off) / 60 | Queue Gemini calls under a per-minute quota (free tier: set 14) instead of hitting HTTP 429; on a 429, wait Google's suggested delay once if it is at most this |
 | `BUSINESS_TIMEZONE` | layer `time.timezone` (UTC) | Zone for "last month"/"today", also set on each query session |
 | `LLM_TEMPERATURE` / `LLM_SEED` | 0 / 42 | Deterministic decoding |
@@ -515,7 +528,7 @@ are refused by Postgres even if application validation were bypassed.
 backend/app/{main,graph,classifier,schema_introspection,schema_retrieval,metrics,llm,fallback_sql,sql_validation,db,visualization,answer,conversation_store,config,tables,schemas,logging_config}.py
 backend/semantic/{nyc,tpcds,default}.yaml              # semantic layers: NYC (app), TPC-DS and dg_* demo (tests)
 backend/scripts/{load_nyc,load_tpcds,seed_db,run_benchmark,golden,redteam,release_gate,grants,load_test}.py
-backend/benchmark/{golden_nyc,everyday_nyc,golden,golden_demo,redteam_nyc,redteam_tpcds,redteam,questions}.yaml
+backend/benchmark/{golden_nyc,everyday_nyc,hard_nyc,golden,golden_demo,redteam_nyc,redteam_tpcds,redteam,questions}.yaml
 backend/tests/test_*.py
 frontend/{app/{page,layout,globals.css},components/{ChatMessage,ClarificationCard,SqlPreview,QueryDetails,ChartView,DataTable}.tsx,lib/{api,types}.ts}
 ```

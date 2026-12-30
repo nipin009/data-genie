@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     LLM_SWITCHABLE: bool = True
     GOOGLE_API_KEY: SecretStr = SecretStr("")
     GEMINI_MODEL: str = "gemini-3.1-flash-lite"
+    # Takes over for a call the main model cannot answer (overloaded, hanging, quota used up). "" = none.
+    GEMINI_FALLBACK_MODEL: str = "gemini-3.5-flash-lite"
     GEMINI_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
     # Optional; empty = the model's default. Gemini 3 models are tuned for
     # their default sampling, so temperature is only sent when set here.

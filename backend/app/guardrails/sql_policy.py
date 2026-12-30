@@ -274,11 +274,19 @@ def validate_sql(
                 return lineage(inner_source, (target.name or "").lower(), depth + 1) if inner_source else None
             return None
 
+        parent = {(a.lower(), b.lower()): (c.lower(), d.lower()) for a, b, c, d in join_edges}
+
+        def same_key(left: Tuple[str, str], right: Tuple[str, str]) -> bool:
+            """Both hold the same key: complaints per zip code and crashes per zip code."""
+            for _ in range(4):
+                left, right = parent.get(left, left), parent.get(right, right)
+            return left == right
+
         for join in joins:
             on = join.args.get("on")
             if on is None:
                 continue
-            pairs = []
+            pairs, shared = [], False
             for eq in on.find_all(exp.EQ):
                 left, right = eq.left, eq.right
                 if isinstance(left, exp.Column) and isinstance(right, exp.Column) and left.table and right.table:
@@ -286,13 +294,24 @@ def validate_sql(
                     rsrc = lineage(alias_map.get(right.table.lower(), right.table.lower()), right.name.lower())
                     if lsrc and rsrc:
                         pairs.append((lsrc, rsrc))
-            if pairs and not any(frozenset(pair) in allowed_pairs for pair in pairs):
+                        # Totals made in subqueries may meet on a key they share. Two raw event tables may not:
+                        # their rows multiply (guardrails/cardinality.py checks what the subqueries hold).
+                        prepared = any(alias_map.get(c.table.lower(), c.table.lower()) in derived for c in (left, right))
+                        shared = shared or (prepared and same_key(lsrc, rsrc))
+            if pairs and not shared and not any(frozenset(pair) in allowed_pairs for pair in pairs):
                 return _fail("join_not_fk", "JOIN condition does not match an allowed foreign-key relationship.")
 
     complexity: List[Tuple[str, str]] = []
     max_joins = policy.limit("max_joins", 6)
-    if len(joins) > max_joins:
-        complexity.append(("too_many_joins", f"Query uses {len(joins)} joins; the limit is {max_joins}."))
+    max_total = policy.limit("max_joins_total", max_joins)
+    per_select: Dict[int, int] = {}
+    for join in joins:
+        owner = id(join.find_ancestor(exp.Select))
+        per_select[owner] = per_select.get(owner, 0) + 1
+    if max(per_select.values(), default=0) > max_joins:
+        complexity.append(("too_many_joins", f"One SELECT uses {max(per_select.values())} joins; the limit is {max_joins}."))
+    elif len(joins) > max_total:
+        complexity.append(("too_many_joins", f"Query uses {len(joins)} joins in all; the limit is {max_total}."))
     for join in joins:
         if join.args.get("on") is None and not join.args.get("using") and not _single_row_source(join.this, ctes):
             complexity.append(("cartesian_product",

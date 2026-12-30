@@ -24,11 +24,12 @@ from langgraph.graph import END, StateGraph
 
 from . import cache
 from .answer import grounded_answer
-from .classifier import WRITE_REASON, Classification, _deterministic_intent_guard, classify
+from .classifier import WRITE_REASON, Classification, _deterministic_intent_guard, classify, only_a_guess
 from .config import get_settings
 from .db import execute_readonly_sql, get_engine, sql_dialect
 from .entity_resolution import bind_planned_filters, resolve_entities, unknown_filter_values
 from .example_bank import examples_context, retrieve_examples, trusted_answer
+from .guardrails.cardinality import Table, check_cardinality
 from .guardrails.fanout import check_fanout
 from .guardrails.scope import data_domains, is_grounded, schema_vocabulary
 from .guardrails.errors import GuardrailError, public_message
@@ -125,6 +126,10 @@ class AgentState(TypedDict, total=False):
     agent_assumptions: List[str]
     investigation: List[Dict[str, Any]]
     value_hint: str
+    reply: str  # the model's own words for a message that needs no query
+    language: str  # what the person wrote in, when it is not English
+    gap: str  # days the question reaches for that have not arrived in the data
+    asked: str  # the person's own words, when ``question`` is their message completed from the conversation
     cached_answer: Dict[str, Any]
     # After execution: checks on the result, assumptions taken, overall confidence.
     checks: List[Dict[str, str]]
@@ -265,12 +270,15 @@ def _about_created_tables(question: str, history: Optional[List[Dict[str, Any]]]
     return any(user_tables.described(t) for t in used)
 
 
+def _capable_model() -> bool:
+    """A model strong enough to judge what a message means and to investigate (AGENT_LOOP)."""
+    mode = get_settings().AGENT_LOOP
+    return not (mode == "off" or (mode == "auto" and active_provider() != "gemini") or not has_llm_runtime())
+
+
 def _use_agent(question: str, history: Optional[List[Dict[str, Any]]]) -> bool:
     """Whether the answering loop handles this question (rows of created tables are never sent to the model)."""
-    mode = get_settings().AGENT_LOOP
-    if mode == "off" or (mode == "auto" and active_provider() != "gemini") or not has_llm_runtime():
-        return False
-    return not _about_created_tables(question, history)
+    return _capable_model() and not _about_created_tables(question, history)
 
 
 def _whole_schema(question: str, snap) -> str:
@@ -392,6 +400,29 @@ def _order_by_names(tree: exp.Expression, known: Dict[str, set], dialect: str) -
     return tree.sql(dialect=dialect, comments=False) if changed else None
 
 
+_CALL_NAMES = {exp.Sum: "total", exp.Avg: "average", exp.Max: "highest", exp.Min: "lowest", exp.Count: "number_of"}
+
+
+def _name_outputs(tree: exp.Expression, dialect: str) -> Optional[str]:
+    """``SELECT SUM(quantity)`` -> ``... AS total_quantity``: a column called "sum" tells the reader nothing."""
+    if not isinstance(tree, exp.Select):
+        return None
+    tree = tree.copy()
+    taken, changed, items = {p.alias_or_name.lower() for p in tree.expressions}, False, []
+    for item in tree.expressions:
+        word = _CALL_NAMES.get(type(item))
+        inner = {c.name.lower() for c in item.find_all(exp.Column)} if word else set()
+        name = "row_count" if word == "number_of" and not inner else f"{word}_{inner.pop()}" if len(inner) == 1 else ""
+        if name and name not in taken:
+            taken.add(name)
+            item, changed = exp.alias_(item.copy(), name), True
+        items.append(item)
+    if not changed:
+        return None
+    tree.set("expressions", items)
+    return tree.sql(dialect=dialect, comments=False)
+
+
 # ---- nodes ----
 def node_cache_lookup(state: AgentState) -> AgentState:
     """Serve a previously validated query for an identical request; re-validate it first."""
@@ -455,14 +486,25 @@ def node_classify(state: AgentState) -> AgentState:
     settings = get_settings()
     question = state["question"]
     guard = _deterministic_intent_guard(question)
+    # Words such as "drop", "key" or "table" only suggest what is meant: a capable model decides that itself.
+    model_decides = _capable_model() and generation_enabled()[0]
+    earlier_answer = any((t.get("metadata") or {}).get("sql") for t in (state.get("history") or [])[-1:])
+    guess = guard if guard is not None and model_decides and only_a_guess(guard) else None
+    if guess is not None and guess.label == "unsupported":
+        guard = None
     earlier = schema_answers.previous_turn(state.get("history"), snap)
     # Words like "table" and "name" also open requests ("make me a table called friends"): unless every word
     # is understood as a question about the structure, the model says which of the two it is.
     maybe = (guard is not None and guard.label == "schema_request" and bool(getattr(snap, "tables", None))
              and not schema_answers.read(question, snap, earlier)[1])
-    change = _table_change(question, state, snap, guard, maybe=maybe)
+    change = _table_change(question, state, snap, guard, maybe=maybe and guess is None)
     if change is not None:
         return change
+    if guess is not None and not (guess.label == "schema_request" and not earlier_answer
+                                  and schema_answers.about_the_whole_database(question, snap)):
+        guard = None
+    if guard is not None and guess is not None:  # "list all tables": every word understood, no model needed
+        return {"classification": guard.label, "class_reason": guard.reason, "missing": [], "clarification_questions": []}
     if schema_answers.continues(question, earlier, snap):
         # "all" after "number of columns in each": on its own it would look unrelated.
         log.info("classify %s -> schema_request (continues a structure question)", redact(question, 80))
@@ -488,7 +530,8 @@ def node_classify(state: AgentState) -> AgentState:
                         "previous": _previous_model_plan(state.get("history"))}
     try:
         c = classify(question, snap.table_names(), state.get("history"), schema_context=schema_context,
-                     vocab=schema_vocabulary(snap), governed=governed, investigates=use_agent)
+                     vocab=schema_vocabulary(snap), governed=governed, investigates=use_agent,
+                     **({"model_decides": True} if model_decides else {}))
     except GuardrailError as e:
         _note(e.code)
         # A model outage or overload is not a verdict on the question: answer
@@ -501,15 +544,27 @@ def node_classify(state: AgentState) -> AgentState:
         change = _table_change(question, state, snap, asked_for=True)
         if change is not None:
             return change
-        c = Classification("unsupported", WRITE_REASON, [], [], 0.9)
+        if use_agent and not table_changes.is_command(question):
+            # Two readings disagree on whether anything should change. Reading the data is harmless.
+            c = Classification("in_scope", "Read as a question about the data.", [], [], 0.6, standalone=c.standalone,
+                               language=c.language)
+        else:
+            c = Classification("unsupported", WRITE_REASON, [], [], 0.9)
     if c.label in ("not_in_schema", "unsupported", "unrelated") and c.confidence < 0.95 and c.code in (None, "out_of_scope") \
             and user_tables.asks_about_created(question):
         # The model overlooked a table the user made; its name and column are in the live schema.
         c = Classification("in_scope", "Asks about a table you created (model label corrected).", [], [], 0.8)
     log.info("classify %s -> %s (%s)", redact(question, 80), c.label, c.reason)
     out: AgentState = {"classification": c.label, "class_reason": c.reason, "missing": c.missing,
-                       "clarification_questions": c.questions}
-    previous = _followup_subject(question, state.get("history"), snap) if c.label == "in_scope" else None
+                       "clarification_questions": c.questions, "reply": c.reply, "language": c.language}
+    previous = None
+    if use_agent:
+        # The same call wrote the complete question, from the whole conversation.
+        if c.label == "in_scope" and 3 <= len(c.standalone) <= 500 and c.standalone != question:
+            log.info("read with the conversation: %s -> %s", redact(question, 80), redact(c.standalone, 200))
+            out["question"], out["asked"] = c.standalone, question
+    elif c.label == "in_scope":
+        previous = _followup_subject(question, state.get("history"), snap)
     if previous:
         # "what about 2024?" -> "total sales in 2024": downstream planning, date
         # resolution and SQL generation then work on a complete question.
@@ -624,7 +679,8 @@ def node_retrieve(state: AgentState) -> AgentState:
     elif model is not None and getattr(plan, "model", None) is not None and not user_tables.names_created_table(question):
         # The governed measures only cover the dataset, never a table someone created.
         out.update(_compile_governed(layer, plan.model, question, resolution, previous, spec, snap))
-    gap = _date_coverage_gap(spec)
+    # The loop is told how far each table reaches and works out what that means for the question.
+    gap = None if not trusted and _use_agent(question, state.get("history")) else _date_coverage_gap(spec)
     if gap:
         _note("date_out_of_range")
     else:
@@ -753,12 +809,55 @@ def route_after_retrieve(state: AgentState) -> str:
     return "generate"
 
 
+def _newest_dates() -> Dict[str, Any]:
+    """Physical event table -> the last day it has rows for."""
+    model, out = get_layer().model, {}
+    for fact in (model.facts.values() if model is not None else ()):
+        role = fact.roles.get("date")
+        if role is None:
+            continue
+        table = get_layer().physical(fact.table)
+        try:
+            newest = _as_date(_column_range(table, role.column)[1])
+        except Exception as exc:  # a hint must never cost the answer
+            log.warning("newest date of %s unknown: %s", table, type(exc).__name__)
+            continue
+        if newest:
+            out[table] = newest
+    return out
+
+
+def _not_there_yet(sql: str) -> str:
+    """A live dataset arrives with a delay: a query that reaches past the newest rows finds gaps, not zeros."""
+    from datetime import date
+    from .consensus import read_sql
+    from .timeutil import today as business_today
+    if not get_layer().time.live:
+        return ""
+    today = business_today()
+    asked = [d for d in (_as_date(x) for x in re.findall(r"\d{4}-\d{2}-\d{2}", sql)) if isinstance(d, date)]
+    if re.search(r"\bCURRENT_(?:DATE|TIMESTAMP)\b|\bNOW\(", sql, re.I):
+        asked.append(today)
+    reading = read_sql(sql, sql_dialect())
+    tables = {t.lower() for t in (reading.tables if reading else ())}
+    late = {t: d for t, d in _newest_dates().items() if t.lower() in tables and any(d < a <= today for a in asked)}
+    if not late:
+        return ""
+    prefix = get_settings().TABLE_PREFIX or ""
+    return " ".join(f"The {t.removeprefix(prefix).replace('_', ' ')} data reaches {d.isoformat()} so far; later days "
+                    f"have not arrived yet." for t, d in sorted(late.items()))
+
+
 def _agent_hints(state: AgentState, snap) -> str:
     """Facts found by code for this question: today's date, periods, values its words match, similar examples."""
     from .timeutil import today as business_today
     layer = get_layer()
     lines = [f"Today is {business_today().isoformat()}." if layer.time.live
              else f"Today, for this data, is {layer.time.as_of or business_today().isoformat()}."]
+    newest = _newest_dates() if layer.time.live else {}
+    if newest:
+        lines.append("Newest rows (nothing later has arrived, so a count for later days is unknown, not 0): "
+                     + ", ".join(f"{t} {d.isoformat()}" for t, d in newest.items()) + ".")
     spec = _spec_from_state(state.get("query_spec"))
     for f in spec.filters if spec else []:
         period = _resolved_range(f)
@@ -768,6 +867,12 @@ def _agent_hints(state: AgentState, snap) -> str:
             break
     if state.get("value_hint"):
         lines.append(state["value_hint"])
+    if state.get("asked"):
+        from .llm import delimited
+        lines.append("The question was completed from the conversation. The person's own words, which win if the two "
+                     f"differ:\n{delimited('message', state['asked'])}")
+    if state.get("language"):
+        lines.append(f"The person wrote in {state['language']}: write note, answer, question and options in {state['language']}.")
     values = value_index.for_question(state["question"], snap)
     if values:
         lines.append(f"Words of the question that occur in the data (they may or may not be what is meant):\n"
@@ -778,7 +883,8 @@ def _agent_hints(state: AgentState, snap) -> str:
 
 def _agent_history(state: AgentState) -> str:
     """Earlier questions and queries, with a question the assistant asked last (the reply may answer it)."""
-    lines = _history_lines(state)
+    settings = get_settings()
+    lines = sanitize_history(state.get("history"), settings.HISTORY_MAX_TURNS, settings.HISTORY_MAX_CHARS, results=True)
     last = next((t for t in reversed(state.get("history") or []) if t.get("role") == "assistant"), {})
     asked = (last.get("metadata") or {}).get("clarification_questions") or []
     if asked:
@@ -796,7 +902,8 @@ def node_investigate(state: AgentState) -> AgentState:
         checked = _check(sql, free)
         if checked.get("validation_error"):
             return agent.Tried(number, sql, code=checked["error_code"], error=checked["validation_error"])
-        tried = agent.Tried(number, checked["sql"], warnings=list(checked.get("warnings") or []))
+        tried = agent.Tried(number, checked["sql"], warnings=list(checked.get("warnings") or []),
+                            advice=checked.get("advice") or "")
         result, error = _run_sql(checked["sql"], free)
         if error:
             tried.code, tried.error = error["error_code"], error["validation_error"]
@@ -809,6 +916,7 @@ def node_investigate(state: AgentState) -> AgentState:
                                        get_policy().limit("small_cell_min_count", 0))
         tried.result = {**result, "rows": rows}
         try:
+            tried.gap = _not_there_yet(tried.sql)
             import sqlglot
             tried.notes = value_index.filter_notes(sqlglot.parse_one(tried.sql, read=sql_dialect()), snap)
         except Exception as exc:  # a hint must never cost the query
@@ -842,7 +950,8 @@ def node_investigate(state: AgentState) -> AgentState:
     reading = read_sql(query.sql, sql_dialect())
     return {**base, "sql": query.sql, "sql_source": "compiled" if compiled else "generated",
             "warnings": query.warnings, "agent_result": {"sql": query.sql, "result": query.result},
-            "agent_answer": found.answer, "agent_assumptions": found.assumptions,
+            "agent_answer": found.answer, "agent_assumptions": found.assumptions + list(dict.fromkeys(t.gap for t in found.tried if t.gap)),
+            "gap": " ".join(dict.fromkeys(t.gap for t in found.tried if t.gap)),
             "review": {"confirmed": found.confirmed, "cut_short": found.cut_short, "queries": len(found.tried)},
             # The plan describes the draft only: another query is described by its own result.
             "query_spec": state.get("query_spec") if compiled else {},
@@ -884,6 +993,9 @@ def node_assistant_info(state: AgentState) -> AgentState:
     q = state["question"].lower()
     name, subject, summary, examples = _domain_text()
     about = f" ({summary})" if summary else ""
+    if state.get("reply"):
+        return {"answer": state["reply"], "done": True, "columns": [], "rows": [], "row_count": 0,
+                "chart": {"type": "none", "reason": "Data Genie information request"}}
     try_these = _examples_sentence(examples)
     if re.search(r"\b(?:thanks?|thx|ty|cheers)\b", q):
         answer = "You're welcome! Ask another question about your data whenever you like."
@@ -1032,6 +1144,9 @@ def _check(sql: str, state: AgentState) -> AgentState:
     sql = res.fixed_sql or sql
     if sql_dialect() == "postgres" and res.ast is not None:
         sql = _order_by_names(res.ast, _known_tables(get_schema_snapshot()), "postgres") or sql
+    if res.ast is not None:
+        import sqlglot
+        sql = _name_outputs(sqlglot.parse_one(sql, read=sql_dialect()), sql_dialect()) or sql
     # The answering loop checks the result against the question itself; the requirements parsed from the wording
     # are guesses there, and would reject a query that found the right value under another name.
     spec = None if state.get("investigated") else _spec_from_state(state.get("query_spec"))
@@ -1054,19 +1169,42 @@ def _check(sql: str, state: AgentState) -> AgentState:
         return {"validation_error": "Dataset rule not followed: " + " ".join(c.message for c in broken),
                 "error_code": "semantic_requirement"}
     model = get_layer().model
-    calendars = {get_layer().physical(f.roles["date"].table) for f in model.facts.values()
-                 if "date" in f.roles} if model is not None else set()
-    fanout = check_fanout(res.ast, get_schema_snapshot().join_edges, calendars)
+    # Tables that only describe others (dates, boroughs, kinds): a condition on them picks rows, nobody counts them.
+    describing = {get_layer().physical(r.table) for f in model.facts.values() for r in f.roles.values()} - {
+        get_layer().physical(f.table) for f in model.facts.values()} if model is not None else set()
+    fanout = check_fanout(res.ast, get_schema_snapshot().join_edges, describing)
     if fanout:
         _note("fanout_aggregate")
         return {"validation_error": f"Semantic validation failed: {fanout}", "error_code": "semantic_fanout"}
+    repeats = _repeated_rows(res.ast)
+    if repeats is not None and repeats.inflated:
+        _note("fanout_aggregate")
+        return {"validation_error": f"Semantic validation failed: {repeats.message}", "error_code": "semantic_fanout"}
     warnings = list(res.warnings)
     for warning in warnings:
         _note(f"report:{warning}")
     if res.row_detail_capped:
         warnings.append("row_detail_capped")
     return {"validation_error": None, "error_code": None, "sql": sql,
-            "row_detail_capped": res.row_detail_capped, "warnings": warnings}
+            "row_detail_capped": res.row_detail_capped, "warnings": warnings,
+            "advice": repeats.message if repeats is not None else ""}
+
+
+def _repeated_rows(tree: Optional[exp.Expression]):
+    """Joins that count rows more than once; the database settles what the declared keys do not."""
+    def is_unique(probe: str) -> Optional[bool]:
+        try:
+            return not execute_readonly_sql(probe, max_rows=1, check_plan=True)["rows"]
+        except Exception as exc:  # unknown is not a reason to reject
+            log.info("join check could not ask the database: %s", type(exc).__name__)
+            return None
+    try:
+        tables = {name.lower(): Table({c.lower() for c in info.column_names}, tuple(k.lower() for k in info.primary_keys))
+                  for name, info in get_schema_snapshot().tables.items()}
+        return check_cardinality(tree, tables, is_unique, sql_dialect())
+    except Exception as exc:
+        log.warning("join check failed: %s", type(exc).__name__)
+        return None
 
 
 def _run_sql(sql: str, state: AgentState, optional: bool = False
@@ -1200,6 +1338,8 @@ def node_execute(state: AgentState) -> AgentState:
         answer = state["cached_answer"]["text"]  # the same rows as when it was written, so still true
     else:
         answer = summarize_with_llm(state["question"], out["columns"], rows, chart)
+        if state.get("gap"):  # the model stopped before it could say so itself
+            answer = f"{state['gap']} {answer}"
     spec = _spec_from_state(state.get("query_spec"))
     checks = result_checks(out["columns"], rows, spec.top_n if spec else None)
     if empty:
@@ -1364,7 +1504,7 @@ def node_offtrack(state: AgentState) -> AgentState:
     why = f"\n\n**Why:** {reason}" if reason and state.get("error_code") is None else ""
     if label == "unrelated":
         _note("out_of_scope")
-        answer = ("That's outside what I can help with. I only answer questions about the connected business "
+        answer = state.get("reply") or ("That's outside what I can help with. I only answer questions about the connected business "
                   f"data, and I don't answer general-knowledge, coding or other unrelated requests.\n\n"
                   f"Available data: {domains}.\n\n{examples}")
     elif label == "not_in_schema":
@@ -1372,7 +1512,8 @@ def node_offtrack(state: AgentState) -> AgentState:
         answer = ("That's a data question, but the connected database doesn't contain the information needed "
                   f"to answer it, so I won't guess.{why}\n\nAvailable data: {domains}.")
     else:
-        answer = (f"I can't run that as a read-only analytics query. {reason} "
+        answer = (state.get("reply") if state.get("error_code") is None else "") or (
+                  f"I can't run that as a read-only analytics query. {reason} "
                   "I can answer read-only questions about the connected data (totals, trends, comparisons, top-N).")
     return {"answer": answer, "done": True, "columns": [], "rows": [], "row_count": 0,
             "chart": {"type": "none", "reason": label or "offtrack"}}
@@ -1525,7 +1666,7 @@ def _answered_by(trace: RequestTrace) -> Optional[str]:
         return None
     settings = get_settings()
     provider = trace.provider or settings.LLM_PROVIDER
-    model = settings.GEMINI_MODEL if provider == "gemini" else settings.LLM_MODEL
+    model = (trace.model or settings.GEMINI_MODEL) if provider == "gemini" else settings.LLM_MODEL
     return f"{provider}:{model}"
 
 

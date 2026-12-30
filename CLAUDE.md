@@ -39,7 +39,7 @@ Benchmark files follow the active semantic layer (`scripts/redteam.dataset_file`
 ## Answering loop
 
 `app/agent.py` (with a hosted model): the model looks values up, tries queries, checks the rows, then answers; code
-keeps the guardrails. Don't send rows of created tables through it. In `everyday_nyc.yaml`, tune only on `split: dev`;
+keeps the guardrails. Don't send rows of created tables through it. In `everyday_nyc.yaml` and `hard_nyc.yaml`, tune only on `split: dev`;
 never adjust prompts, guidance or synonyms to `heldout` questions.
 
 ## Working rules

@@ -173,6 +173,14 @@ def continues(question: str, previous: Optional[Dict[str, Any]], snap) -> bool:
     return not named and bool(rest & extra) and rest <= _KNOWN
 
 
+def about_the_whole_database(question: str, snap) -> bool:
+    """"List all tables", "how many tables are there": understood word for word, and no table is named."""
+    plan, sure = read(question, snap)
+    words = set(_words(normalize(question)))
+    return bool(plan) and sure and not _mentions(question, list(snap.tables))[0] and bool(
+        words & ({"tables", "database", "db"} | _SCHEMA))
+
+
 def asks_about_structure(question: str, snap) -> bool:
     """Every word is understood and it is plainly about the tables: no model is needed to route it.
 

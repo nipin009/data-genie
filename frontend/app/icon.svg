@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-33 -40 66 66">
+  <!-- The genie's face from components/sketch/Genie.tsx, with bolder lines and bigger eyes for 16px. -->
+  <style>.ink{stroke:#262938}.hair,.dot{fill:#262938}.dot{stroke:none}.skin{fill:#a4c6fa}.band{fill:none;stroke:#ffd84d}.eye{fill:#ffffff}@media (prefers-color-scheme:dark){.ink{stroke:#f0f3ec}.hair,.dot{fill:#f0f3ec}.dot{stroke:none}.skin{fill:#4a709e}.band{fill:none;stroke:#d6a828}.eye{fill:#26352f}}</style>
+  <g class="ink" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+    <path class="hair" d="M-6 -22 Q-10 -37 4 -38 Q15 -35 6 -22Z"/>
+    <path class="skin" d="M-23 1 Q-31 -3 -29 6 Q-27 11 -22 8 M23 1 Q31 -3 29 6 Q27 11 22 8"/>
+    <path class="skin" d="M-23 -2 C-24 -17 -12 -25 1 -24 C15 -24 25 -14 24 1 C23 15 13 24 -1 24 C-14 23 -23 13 -23 -2Z"/>
+    <path class="band" d="M-9 -22 Q0 -18 9 -22" stroke-width="6"/>
+    <ellipse class="eye" cx="-9" cy="-2" rx="6.4" ry="7.2" stroke-width="2.2"/>
+    <ellipse class="eye" cx="10" cy="-2" rx="6.4" ry="7.2" stroke-width="2.2"/>
+    <circle class="dot" cx="-8.5" cy="-1.5" r="3.4"/>
+    <circle class="dot" cx="10.5" cy="-1.5" r="3.4"/>
+    <path fill="none" d="M-8 11 Q1 19 10 10"/>
+  </g>
+</svg>

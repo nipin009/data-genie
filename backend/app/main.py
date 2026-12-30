@@ -341,10 +341,11 @@ def _audit(cid: str, request_text: str, result: Optional[dict], started: float, 
 
 def _starts_new_topic(user_text: str) -> bool:
     """True when a reply to a clarification is really a new, non-data or unsafe request."""
-    from .classifier import _deterministic_intent_guard
+    from .classifier import _deterministic_intent_guard, only_a_guess
     from .guardrails import scope
-    from .graph import get_schema_snapshot
-    if _deterministic_intent_guard(user_text) is not None:
+    from .graph import _capable_model, get_schema_snapshot
+    guard = _deterministic_intent_guard(user_text)
+    if guard is not None and not (only_a_guess(guard) and _capable_model()):
         return True  # small talk, table questions, injection, writes, PII
     try:
         vocab = scope.schema_vocabulary(get_schema_snapshot())
@@ -361,6 +362,7 @@ def _clarification_prompt(original_question: str, questions: list, prior_answers
     if questions:
         parts.append("Outstanding questions: " + "; ".join(questions))
     parts.append(f"User clarification: {new_answers}")
+    parts.append("(If that is a new question rather than an answer, it replaces the original request.)")
     return "\n".join(parts)
 
 

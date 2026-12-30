@@ -220,7 +220,7 @@ def test_grounded_answers_print_years_without_separators():
     from app.answer import grounded_answer
     rows = [{"d_year": 1998, "channel": "web", "total_revenue": 1000.5}] * 6
     text = grounded_answer("revenue by year", ["d_year", "channel", "total_revenue"], rows)
-    assert "d_year=1998" in text and "1,998" not in text and "1,000.50" in text
+    assert "Year: 1998" in text and "1,998" not in text and "1,000.50" in text
 
 
 def test_grounded_answer_summarises_each_series():

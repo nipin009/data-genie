@@ -52,6 +52,8 @@ questions:
   question: Is the city getting louder? Compare this year with last year.
   reference_sql: SELECT SUM(CASE WHEN c.year = 2025 THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN c.year = 2026 THEN 1 ELSE 0 END) AS b FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id JOIN calendar c ON c.date_key = s.created_date WHERE t.complaint_group = 'Noise'
   also:
+  # The same days of both years, up to the newest rows (data arrives days late).
+  - SELECT SUM(CASE WHEN s.created_date < DATE '2026-01-01' AND s.created_date <= (SELECT MAX(created_date) FROM service_requests) - INTERVAL '1 year' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN s.created_date >= DATE '2026-01-01' THEN 1 ELSE 0 END) AS b FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id WHERE t.complaint_group = 'Noise'
   - SELECT SUM(CASE WHEN s.created_date < DATE '2026-01-01' AND s.created_date <= CURRENT_DATE - INTERVAL '1 year' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN s.created_date >= DATE '2026-01-01' THEN 1 ELSE 0 END) AS b FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id WHERE t.complaint_group = 'Noise'
 - id: ED07
   split: dev

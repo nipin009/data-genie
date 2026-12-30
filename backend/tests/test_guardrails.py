@@ -389,3 +389,28 @@ def test_llm_timeout_is_reported_not_misclassified(monkeypatch):
     monkeypatch.setattr(graph, "has_llm_runtime", lambda: False)
     out = graph.node_classify({"question": "Show failed payments"})
     assert out["error_code"] == "llm_timeout" and "did not respond" in out["class_reason"]
+
+
+def test_totals_from_two_tables_may_meet_on_a_key_they_share():
+    from app.sql_validation import validate_sql
+    known = {"requests": {"id", "zip", "day"}, "crashes": {"id", "zip", "day"}, "zips": {"zip"}, "days": {"day"}}
+    edges = [("requests", "zip", "zips", "zip"), ("crashes", "zip", "zips", "zip"),
+             ("requests", "day", "days", "day"), ("crashes", "day", "days", "day")]
+
+    def code(sql):
+        return validate_sql(sql, known, 500, join_edges=edges).code
+    totals = "SELECT a.zip FROM (SELECT zip, COUNT(*) AS n FROM requests GROUP BY zip) a JOIN (SELECT {c} FROM crashes GROUP BY 1) b ON b.{c} = a.zip"
+    assert code(totals.format(c="zip")) is None
+    assert code(totals.format(c="day")) == "join_not_fk"  # not the same thing
+    assert code("SELECT COUNT(DISTINCT r.id) FROM requests r JOIN crashes c ON c.zip = r.zip") == "join_not_fk"  # raw events
+
+
+def test_the_join_limit_is_per_select_with_a_ceiling_for_the_whole_query():
+    from app.sql_validation import validate_sql
+    known, edges = {"facts": {"id", "day"}, "days": {"day"}}, [("facts", "day", "days", "day")]
+    one = "(SELECT f.day, COUNT(*) AS n FROM facts f JOIN days d ON d.day = f.day GROUP BY f.day)"
+
+    def query(parts):
+        return "SELECT t0.day FROM " + one + " t0 " + " ".join(f"JOIN {one} t{i} ON t{i}.day = t0.day" for i in range(1, parts))
+    assert validate_sql(query(5), known, 500, join_edges=edges).ok  # 9 joins, at most 4 in one SELECT
+    assert validate_sql(query(8), known, 500, join_edges=edges).code == "too_many_joins"

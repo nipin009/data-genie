@@ -28,6 +28,7 @@ class RequestTrace:
     started: float = field(default_factory=time.monotonic)
     deadline_s: float = 0.0  # 0 = no overall request deadline
     provider: Optional[str] = None  # model provider chosen for this request (None = default)
+    model: Optional[str] = None  # hosted model that answered last (the backup model may have taken over)
     principal: str = "local"         # who asked; used for logs and database row-level security
     role: str = "local"
     # Streaming listener for out-of-band notices (e.g. waiting for a model quota); never serialized.

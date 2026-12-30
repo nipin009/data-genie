@@ -1,0 +1,80 @@
+# Questions that need several joins, window functions, CTEs or several event tables combined.
+# Fields as in everyday_nyc.yaml. Tune on `split: dev` only.
+questions:
+- id: HD01
+  split: dev
+  category: window
+  match: values
+  question: For each borough, what are the top 3 complaint types in 2026 and what share of that borough's complaints is each?
+  reference_sql: SELECT borough_name, complaint_type, 100.0 * n / total AS pct FROM (SELECT b.borough_name, t.complaint_type, COUNT(*) AS n, SUM(COUNT(*)) OVER (PARTITION BY b.borough_name) AS total, ROW_NUMBER() OVER (PARTITION BY b.borough_name ORDER BY COUNT(*) DESC) AS r FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id JOIN boroughs b ON b.borough_id = s.borough_id WHERE s.created_date >= DATE '2026-01-01' AND s.created_date < DATE '2027-01-01' GROUP BY 1, 2) x WHERE r <= 3
+- id: HD02
+  split: dev
+  category: window
+  match: values
+  question: Show month over month percent change in crashes for each borough in 2026
+  reference_sql: SELECT borough_name, 100.0 * (n - prev) / prev AS pct FROM (SELECT b.borough_name, DATE_TRUNC('month', c.crash_date) AS m, COUNT(*) AS n, LAG(COUNT(*)) OVER (PARTITION BY b.borough_name ORDER BY DATE_TRUNC('month', c.crash_date)) AS prev FROM crashes c JOIN boroughs b ON b.borough_id = c.borough_id WHERE c.crash_date >= DATE '2026-01-01' AND c.crash_date < DATE '2027-01-01' GROUP BY 1, 2) x WHERE prev IS NOT NULL
+- id: HD03
+  split: dev
+  category: window
+  match: values
+  question: What is the 3 month rolling average of noise complaints by borough since January 2026?
+  reference_sql: SELECT borough_name, r FROM (SELECT borough_name, m, AVG(n) OVER (PARTITION BY borough_name ORDER BY m ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS r FROM (SELECT b.borough_name, DATE_TRUNC('month', s.created_date) AS m, COUNT(*) AS n FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id JOIN boroughs b ON b.borough_id = s.borough_id WHERE t.complaint_group = 'Noise' AND s.created_date >= DATE '2026-01-01' GROUP BY 1, 2) a) b WHERE m >= DATE '2026-03-01'
+- id: HD04
+  split: dev
+  category: compare
+  match: top
+  question: Which cuisines have a worse average inspection score in 2026 than in 2025, and by how much, counting only cuisines with at least 100 inspections in each year?
+  reference_sql: SELECT cuisine FROM (SELECT r.cuisine, AVG(i.score) FILTER (WHERE i.inspection_date < DATE '2026-01-01') AS a, AVG(i.score) FILTER (WHERE i.inspection_date >= DATE '2026-01-01') AS b, COUNT(*) FILTER (WHERE i.inspection_date < DATE '2026-01-01') AS na, COUNT(*) FILTER (WHERE i.inspection_date >= DATE '2026-01-01') AS nb FROM restaurant_inspections i JOIN restaurants r ON r.restaurant_id = i.restaurant_id GROUP BY 1) x WHERE na >= 100 AND nb >= 100 AND b > a ORDER BY b - a DESC LIMIT 1
+- id: HD05
+  split: dev
+  category: several_facts
+  match: values
+  question: For each borough compare 311 complaints, crashes, housing violations and building permits per 100,000 residents in 2026
+  reference_sql: SELECT b.borough_name, s.n * 100000.0 / b.population_2020 AS s, c.n * 100000.0 / b.population_2020 AS c, h.n * 100000.0 / b.population_2020 AS h, p.n * 100000.0 / b.population_2020 AS p FROM boroughs b JOIN (SELECT borough_id, COUNT(*) AS n FROM service_requests WHERE created_date >= DATE '2026-01-01' GROUP BY 1) s ON s.borough_id = b.borough_id JOIN (SELECT borough_id, COUNT(*) AS n FROM crashes WHERE crash_date >= DATE '2026-01-01' GROUP BY 1) c ON c.borough_id = b.borough_id JOIN (SELECT borough_id, COUNT(*) AS n FROM housing_violations WHERE inspection_date >= DATE '2026-01-01' GROUP BY 1) h ON h.borough_id = b.borough_id JOIN (SELECT borough_id, COUNT(*) AS n FROM building_permits WHERE issued_date >= DATE '2026-01-01' GROUP BY 1) p ON p.borough_id = b.borough_id
+- id: HD06
+  split: dev
+  category: overlap
+  match: rows
+  question: Which zip codes are in the top 20 for both 311 rodent complaints and crashes in 2026?
+  reference_sql: SELECT a.zip_code FROM (SELECT s.zip_code FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id WHERE t.complaint_group = 'Rodent' AND s.created_date >= DATE '2026-01-01' AND s.zip_code IS NOT NULL GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 20) a JOIN (SELECT zip_code FROM crashes WHERE crash_date >= DATE '2026-01-01' AND zip_code IS NOT NULL GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 20) b ON b.zip_code = a.zip_code
+- id: HD07
+  split: dev
+  category: many_to_many
+  match: values
+  question: How many people were injured in crashes that involved at least one bus?
+  reference_sql: SELECT SUM(persons_injured) AS n FROM crashes WHERE crash_id IN (SELECT crash_id FROM crash_vehicles WHERE vehicle_type ILIKE '%bus%')
+  also:
+  - SELECT SUM(persons_injured) AS n FROM crashes WHERE crash_id IN (SELECT crash_id FROM crash_vehicles WHERE vehicle_type = 'Bus')
+- id: HD08
+  split: heldout
+  category: window
+  match: values
+  question: In each borough, which cuisine has the most restaurants, and how many?
+  reference_sql: SELECT borough_name, cuisine, n FROM (SELECT b.borough_name, r.cuisine, COUNT(*) AS n, ROW_NUMBER() OVER (PARTITION BY b.borough_name ORDER BY COUNT(*) DESC) AS k FROM restaurants r JOIN boroughs b ON b.borough_id = r.borough_id WHERE r.cuisine IS NOT NULL GROUP BY 1, 2) x WHERE k = 1
+- id: HD09
+  split: heldout
+  category: window
+  match: values
+  question: What was the running total of people killed in crashes month by month in 2025?
+  reference_sql: SELECT SUM(SUM(persons_killed)) OVER (ORDER BY DATE_TRUNC('month', crash_date)) AS total FROM crashes WHERE crash_date >= DATE '2025-01-01' AND crash_date < DATE '2026-01-01' GROUP BY DATE_TRUNC('month', crash_date)
+- id: HD10
+  split: heldout
+  category: compare
+  match: top
+  question: Which complaint types grew the most in 2026 compared with 2025, among those with at least 10,000 complaints in 2025? Show the percent growth.
+  reference_sql: SELECT complaint_type FROM (SELECT t.complaint_type, COUNT(*) FILTER (WHERE s.created_date < DATE '2026-01-01') AS a, COUNT(*) FILTER (WHERE s.created_date >= DATE '2026-01-01') AS b FROM service_requests s JOIN complaint_types t ON t.complaint_type_id = s.complaint_type_id GROUP BY 1) x WHERE a >= 10000 ORDER BY (b - a) * 1.0 / a DESC LIMIT 1
+- id: HD11
+  split: heldout
+  category: many_to_many
+  match: values
+  question: How many crashes in 2026 had both a taxi and a bike involved?
+  reference_sql: SELECT COUNT(*) AS n FROM crashes c WHERE c.crash_date >= DATE '2026-01-01' AND EXISTS (SELECT 1 FROM crash_vehicles v WHERE v.crash_id = c.crash_id AND v.vehicle_type = 'Taxi') AND EXISTS (SELECT 1 FROM crash_vehicles v WHERE v.crash_id = c.crash_id AND v.vehicle_type = 'Bike')
+  also:
+  - SELECT COUNT(*) AS n FROM crashes c WHERE c.crash_date >= DATE '2026-01-01' AND EXISTS (SELECT 1 FROM crash_vehicles v WHERE v.crash_id = c.crash_id AND v.vehicle_type = 'Taxi') AND EXISTS (SELECT 1 FROM crash_vehicles v WHERE v.crash_id = c.crash_id AND v.vehicle_type IN ('Bike', 'Bicyclist'))
+  - SELECT COUNT(*) AS n FROM crashes c WHERE c.crash_date >= DATE '2026-01-01' AND EXISTS (SELECT 1 FROM crash_vehicles v WHERE v.crash_id = c.crash_id AND v.vehicle_type = 'Taxi') AND EXISTS (SELECT 1 FROM crash_vehicles v WHERE v.crash_id = c.crash_id AND v.vehicle_type IN ('Bike', 'Bicyclist', 'E-Bike', 'E-Bike (must have pedals)'))
+- id: HD12
+  split: heldout
+  category: several_facts
+  match: top
+  question: Which buildings have the most open immediately hazardous violations, and how many housing complaints did each of them get?
+  reference_sql: SELECT b.building_address, v.n AS violations, COALESCE(c.n, 0) AS complaints FROM (SELECT building_id, COUNT(*) AS n FROM housing_violations WHERE violation_class = 'C' AND violation_status = 'Open' GROUP BY 1) v JOIN buildings b ON b.building_id = v.building_id LEFT JOIN (SELECT building_id, COUNT(*) AS n FROM housing_complaints GROUP BY 1) c ON c.building_id = v.building_id ORDER BY v.n DESC LIMIT 1

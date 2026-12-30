@@ -4,7 +4,7 @@
 # linking, the SQL policy and the output guard. Bump `version` whenever a rule
 # changes: it is part of every cache key, so cached SQL is re-derived under the
 # new policy.
-version: 6
+version: 7
 
 # Columns that must never be read by generated SQL or returned by the API.
 sensitive_columns:
@@ -100,6 +100,44 @@ allowed_functions:
   - STDDEV_POP
   - STDDEV_SAMP
   - VARIANCE
+  - VARIANCE_POP
+  - COVAR_POP
+  - COVAR_SAMP
+  - CORR
+  - REGR_SLOPE
+  - REGR_INTERCEPT
+  - REGR_R2
+  - PERCENTILE_CONT
+  - PERCENTILE_DISC
+  - MODE
+  - NTILE
+  - PERCENT_RANK
+  - CUME_DIST
+  - FIRST_VALUE
+  - LAST_VALUE
+  - NTH_VALUE
+  - GREATEST
+  - LEAST
+  - LOGICAL_OR
+  - LOGICAL_AND
+  - SQRT
+  - POWER
+  - LN
+  - EXP
+  - LOG
+  - SIGN
+  - TRUNC
+  - WIDTH_BUCKET
+  - INITCAP
+  - REPLACE
+  - LEFT
+  - RIGHT
+  - SPLIT_PART
+  - STR_POSITION
+  - CONCAT_WS
+  - MAKE_DATE
+  - TO_DATE
+  - AGE
 
 # Casts to object-identifier types turn strings into catalog lookups.
 forbidden_cast_types:
@@ -116,7 +154,8 @@ forbidden_cast_types:
   - oid
 
 limits:
-  max_joins: 6
+  max_joins: 6          # in one SELECT
+  max_joins_total: 14   # in the whole statement: several tables totalled in their own subqueries
   max_subquery_depth: 3
   max_offset: 10000
   row_detail_limit: 100

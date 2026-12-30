@@ -65,34 +65,34 @@ def _aggregates(select: exp.Select) -> List[exp.Expression]:
     return found
 
 
-def _counts_rows_by_period(agg: exp.Expression, alias_map: Dict[str, str], calendars: Set[str]) -> bool:
-    """``SUM(CASE WHEN cal.year = 2025 THEN 1 ELSE 0 END)``: a row count split by period.
+def _only_picks_rows(agg: exp.Expression, alias_map: Dict[str, str], describing: Set[str]) -> bool:
+    """``SUM(CASE WHEN cal.year = 2025 THEN 1 ELSE 0 END)``: a row count split by period, borough or kind.
 
-    The calendar only decides which rows count, no calendar value is added up,
-    so joining it to a fact repeats nothing. A condition on any other parent
+    The describing table only decides which rows count, none of its values is
+    added up, so joining it to a fact repeats nothing. A condition on any other parent
     table is still checked: counting orders by status after joining their items
     does inflate.
     """
     case = agg.this
-    if not calendars or not isinstance(case, exp.Case) or case.this is not None:
+    if not describing or not isinstance(case, exp.Case) or case.this is not None:
         return False
     values = [branch.args.get("true") for branch in case.args.get("ifs") or []] + [case.args.get("default")]
     if any(v is not None and v.find(exp.Column) for v in values):
         return False
     columns = list(case.find_all(exp.Column))
-    return bool(columns) and all(alias_map.get((c.table or "").lower()) in calendars for c in columns)
+    return bool(columns) and all(alias_map.get((c.table or "").lower()) in describing for c in columns)
 
 
 def check_fanout(parsed: Optional[exp.Expression], edges: Iterable[Edge],
-                 calendars: Iterable[str] = ()) -> Optional[str]:
+                 describing: Iterable[str] = ()) -> Optional[str]:
     """Return a repair hint when an aggregate is inflated by a one-to-many join.
 
-    ``calendars`` are the date dimension tables of the dataset, if any.
+    ``describing`` are the tables that only describe others (dates, places, kinds), if any.
     """
     if parsed is None:
         return None
     edges = list(edges or [])
-    calendars = {c.lower() for c in calendars}
+    describing = {c.lower() for c in describing}
     for select in parsed.find_all(exp.Select):
         alias_map = _select_tables(select)
         tables = set(alias_map.values())
@@ -100,7 +100,7 @@ def check_fanout(parsed: Optional[exp.Expression], edges: Iterable[Edge],
             continue
         children = _children(edges, tables)
         for agg in _aggregates(select):
-            if _counts_rows_by_period(agg, alias_map, calendars):
+            if _only_picks_rows(agg, alias_map, describing):
                 continue
             agg_tables: Set[str] = set()
             unresolved = False
